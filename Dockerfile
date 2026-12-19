@@ -1,8 +1,8 @@
 # Multi-stage production Dockerfile for RapidResQ X
 FROM node:22-alpine AS builder
 WORKDIR /app
-COPY package.json package-lock.json* bun.lock* ./
-RUN npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+COPY package.json package-lock.json ./
+RUN npm ci --legacy-peer-deps --no-audit --no-fund
 COPY . .
 RUN npm run build
 
