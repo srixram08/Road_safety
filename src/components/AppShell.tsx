@@ -253,6 +253,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
             </div>
             {renderNav(() => setSidebarOpen(false), false)}
+            <div className="p-3 border-t border-[#25282D] space-y-2 shrink-0">
+              <div className="px-2">
+                <div className="text-xs font-medium text-white truncate">{user?.displayName}</div>
+                <div className="text-[11px] text-[#8B9099] truncate mt-0.5">
+                  {user?.authMode === 'demo' ? 'Sandbox · ' : ''}
+                  {user?.role}
+                </div>
+              </div>
+              <button
+                onClick={() => {
+                  setSidebarOpen(false);
+                  void handleSignOut();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium text-[#C5CAD3] hover:text-white hover:bg-[#25282D] transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Sign out</span>
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -442,6 +461,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="h-8 px-3 text-xs font-bold bg-[#E52B32] hover:bg-[#D02229] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Simulate / SOS
+            </button>
+
+            <button
+              onClick={() => void handleSignOut()}
+              aria-label="Sign out"
+              title="Sign out"
+              className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#4B5563] hover:text-[#17191D] hover:bg-[#F4F5F7] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>
         </header>

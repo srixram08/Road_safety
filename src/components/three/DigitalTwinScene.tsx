@@ -977,7 +977,7 @@ export function DigitalTwinScene({
     renderer.toneMappingExposure = 1.12;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setClearColor(0x131d2d, 1);
 
     const width = container.clientWidth || 720;
@@ -1520,7 +1520,7 @@ export function DigitalTwinScene({
 
     let frameId = 0;
     let stopped = false;
-    const clock = new THREE.Clock();
+    let lastFrameMs = performance.now();
     let elapsed = 0;
     let lastPreset: TwinCameraPreset = propsRef.current.preset;
 
@@ -1546,7 +1546,9 @@ export function DigitalTwinScene({
 
     const tick = () => {
       if (stopped) return;
-      const delta = Math.min(0.05, clock.getDelta());
+      const nowMs = performance.now();
+      const delta = Math.min(0.05, Math.max(0, (nowMs - lastFrameMs) / 1000));
+      lastFrameMs = nowMs;
       const p = propsRef.current;
       if (!prefersReducedMotion && p.playing) elapsed += delta;
 

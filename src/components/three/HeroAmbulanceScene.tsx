@@ -1731,7 +1731,7 @@ export function HeroAmbulanceScene() {
     renderer.toneMappingExposure = 0.94; // keeps white clearcoat crisp & crimson deep
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setClearColor(0xf4f5f7, 0);
 
     const width = container.clientWidth || 640;
@@ -1881,7 +1881,7 @@ export function HeroAmbulanceScene() {
 
     let frameId = 0;
     let stopped = false;
-    const clock = new THREE.Clock();
+    let lastFrameMs = performance.now();
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1907,7 +1907,9 @@ export function HeroAmbulanceScene() {
     let elapsedTotal = 0;
     const tick = () => {
       if (stopped) return;
-      const delta = Math.min(0.05, clock.getDelta());
+      const nowMs = performance.now();
+      const delta = Math.min(0.05, Math.max(0, (nowMs - lastFrameMs) / 1000));
+      lastFrameMs = nowMs;
 
       if (!prefersReducedMotion) {
         elapsedTotal += delta;
