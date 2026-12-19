@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { EcosystemProvider, useEcosystem } from './context/EcosystemContext.tsx';
+import { getPostLoginPath } from './lib/viewport.ts';
 import { CitizenSosPage } from './pages/CitizenSosPage.tsx';
 import { CommandCenter } from './pages/CommandCenter.tsx';
 import { DetectionPage } from './pages/DetectionPage.tsx';
@@ -44,7 +45,7 @@ function AuthenticatedApp() {
     <Routes>
       <Route path="/landing" element={<LandingPage />} />
       <Route path="/sos" element={<CitizenSosPage />} />
-      <Route path="/login" element={<Navigate to="/" replace />} />
+      <Route path="/login" element={<Navigate to={getPostLoginPath()} replace />} />
       <Route
         path="/*"
         element={

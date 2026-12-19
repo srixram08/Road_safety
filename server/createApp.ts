@@ -2116,6 +2116,22 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     },
   );
 
+  // Always return JSON for /api/* errors (e.g. malformed JSON or >1 MB payloads) instead of HTML.
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      return next(err);
+    }
+    const e = err as { type?: string; status?: number; message?: string };
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      return res.status(413).json({ error: 'Request payload too large. Try removing or reducing the attached photo.' });
+    }
+    if (e?.type === 'entity.parse.failed' || e?.status === 400) {
+      return res.status(400).json({ error: 'Invalid JSON request payload.' });
+    }
+    log('error', 'api.unhandled_error', { path: req.path, message: e?.message || String(err) });
+    return res.status(500).json({ error: 'Internal server error.' });
+  });
+
   const close = async () => {
     if (ticker) clearInterval(ticker);
     mqttService.stop();

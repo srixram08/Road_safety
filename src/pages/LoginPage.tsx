@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, Loader2, ShieldCheck } from 'lucide-react';
 import { DEMO_ACCOUNTS, useEcosystem } from '../context/EcosystemContext.tsx';
+import { getPostLoginPath } from '../lib/viewport.ts';
 import type { UserRole } from '../types/ecosystem.ts';
 
 const LOGIN_AMBULANCE_URL = '/src/assets/images/login_ambulance_graphite_1797669274381.jpg';
@@ -26,7 +27,7 @@ export function LoginPage() {
     setSigningIn(true);
     try {
       await loginWithGoogle();
-      navigate('/');
+      // App.tsx redirects from /login to getPostLoginPath() once auth state resolves.
     } catch (err) {
       setAuthError(
         err instanceof Error
@@ -40,7 +41,7 @@ export function LoginPage() {
 
   const handleDemoLogin = (role: UserRole) => {
     loginDemoRole(role);
-    navigate('/');
+    navigate(getPostLoginPath(), { replace: true });
   };
 
   return (

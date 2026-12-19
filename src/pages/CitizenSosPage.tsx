@@ -59,6 +59,34 @@ interface TrackedIncident {
   timeline: { timestamp: string; stage: string; detail: string }[];
 }
 
+async function readApiJson<T extends { error?: string }>(
+  res: Response,
+): Promise<{ ok: true; data: T } | { ok: false; message: string }> {
+  const text = await res.text();
+  if (!text) {
+    return {
+      ok: false,
+      message: `SOS server returned an empty response (HTTP ${res.status}).`,
+    };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) as T };
+  } catch {
+    const snippet = text.trimStart().toLowerCase();
+    const looksHtml = snippet.startsWith('<!doctype') || snippet.startsWith('<html');
+    if (looksHtml) {
+      return {
+        ok: false,
+        message: `SOS backend API is unreachable (HTTP ${res.status} returned HTML instead of JSON). Verify the Express server is running and handling /api routes.`,
+      };
+    }
+    return {
+      ok: false,
+      message: `Unexpected non-JSON response from SOS server (HTTP ${res.status}).`,
+    };
+  }
+}
+
 function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
@@ -233,15 +261,20 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
           photoDataUrl: photoDataUrl || undefined,
         }),
       });
-      const data = await res.json();
+      const parsed = await readApiJson<SubmissionReceipt & { error?: string }>(res);
+      if (!parsed.ok) {
+        setSubmitError(`${parsed.message} If in danger, call local emergency services directly.`);
+        return;
+      }
+      const data = parsed.data;
       if (!res.ok) {
-        setSubmitError(data.error || 'Could not submit SOS request.');
+        setSubmitError(data.error || `Could not submit SOS request (HTTP ${res.status}).`);
         return;
       }
       setReceipt({ ...data, mode: 'LIVE' });
       setTrackCode(data.trackingCode || data.id);
     } catch {
-      setSubmitError('Network error while submitting SOS. If in danger, call local emergency services directly.');
+      setSubmitError('Network error while submitting SOS. Check your connection and confirm the backend server is reachable. If in danger, call local emergency services directly.');
     } finally {
       setSubmitting(false);
     }
@@ -291,13 +324,19 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
       }
 
       const res = await fetch(`/api/citizen/sos/${encodeURIComponent(code)}`);
-      const data = await res.json();
-      if (!res.ok) {
+      const parsed = await readApiJson<TrackedIncident & { error?: string }>(res);
+      if (!parsed.ok) {
         setTracked(null);
-        setTrackError(data.error || 'Incident not found.');
+        setTrackError(parsed.message);
         return;
       }
-      setTracked(data as TrackedIncident);
+      const data = parsed.data;
+      if (!res.ok) {
+        setTracked(null);
+        setTrackError(data.error || `Incident not found (HTTP ${res.status}).`);
+        return;
+      }
+      setTracked(data);
     } catch {
       setTrackError('Unable to check status right now.');
     } finally {
@@ -317,18 +356,26 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
       setCancelMsg('Cancellation request recorded in local sandbox.');
       return;
     }
-    const res = await fetch(`/api/citizen/sos/${encodeURIComponent(tracked.trackingCode || tracked.id)}/cancel`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reason: cancelReason || 'Reporter requested emergency cancellation.' }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setCancelMsg(data.error || 'Could not submit cancellation request.');
-      return;
+    try {
+      const res = await fetch(`/api/citizen/sos/${encodeURIComponent(tracked.trackingCode || tracked.id)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: cancelReason || 'Reporter requested emergency cancellation.' }),
+      });
+      const parsed = await readApiJson<{ error?: string }>(res);
+      if (!parsed.ok) {
+        setCancelMsg(parsed.message);
+        return;
+      }
+      if (!res.ok) {
+        setCancelMsg(parsed.data.error || `Could not submit cancellation request (HTTP ${res.status}).`);
+        return;
+      }
+      setCancelMsg('Cancellation request sent to the control room for review.');
+      void handleTrackLookup(tracked.trackingCode || tracked.id);
+    } catch {
+      setCancelMsg('Network error while requesting cancellation. Please retry or contact the control room.');
     }
-    setCancelMsg('Cancellation request sent to the control room for review.');
-    void handleTrackLookup(tracked.trackingCode || tracked.id);
   };
 
   const content = (
