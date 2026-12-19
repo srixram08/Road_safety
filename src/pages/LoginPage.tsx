@@ -1,20 +1,41 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Loader2, ShieldCheck } from 'lucide-react';
+import {
+  Ambulance,
+  ArrowLeft,
+  ArrowRight,
+  Building2,
+  Car,
+  Loader2,
+  ShieldAlert,
+  ShieldCheck,
+  Shield,
+  Siren,
+  Users,
+} from 'lucide-react';
 import { DEMO_ACCOUNTS, useEcosystem } from '../context/EcosystemContext.tsx';
 import { getPostLoginPath } from '../lib/viewport.ts';
 import type { UserRole } from '../types/ecosystem.ts';
 
 const LOGIN_AMBULANCE_URL = '/src/assets/images/login_ambulance_graphite_1797669274381.jpg';
 
-const ROLE_SUMMARIES: Record<UserRole, string> = {
-  'Super Administrator': 'Governance, devices, users, and audit logs',
-  'Emergency Coordinator': 'Incident review, priority, dispatch, and routing',
-  'Ambulance Operator': 'Assigned mission tracking and status updates',
-  'Hospital Administrator': 'ED readiness, beds, and incoming case response',
-  'First Responder': 'Nearby alerts, availability, and scene assist',
-  'Vehicle User': 'ESP32 telemetry, crash test, and Manual SOS',
+const ROLE_TILE_META: Record<UserRole, { label: string; short: string; icon: typeof Shield }> = {
+  'Emergency Coordinator': { label: 'Officer Login', short: 'Dispatch & ops', icon: Siren },
+  'Super Administrator': { label: 'Super Admin', short: 'System & RBAC', icon: Shield },
+  'Ambulance Operator': { label: 'Ambulance', short: 'Mission crew', icon: Ambulance },
+  'Hospital Administrator': { label: 'Hospital ER', short: 'Beds & intake', icon: Building2 },
+  'First Responder': { label: 'Responder', short: 'Scene assist', icon: Users },
+  'Vehicle User': { label: 'Vehicle User', short: 'Telemetry & SOS', icon: Car },
 };
+
+const ROLE_ORDER: UserRole[] = [
+  'Emergency Coordinator',
+  'Super Administrator',
+  'Ambulance Operator',
+  'Hospital Administrator',
+  'First Responder',
+  'Vehicle User',
+];
 
 export function LoginPage() {
   const { loginWithGoogle, loginDemoRole } = useEcosystem();
@@ -113,19 +134,23 @@ export function LoginPage() {
           </div>
 
           <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#FEF2F2] border border-[#FECACA] text-[11px] font-semibold text-[#E52B32]">
+              Citizen Portal
+            </div>
             <h2 className="text-2xl font-bold tracking-tight text-[#17191D]">
               Welcome to RapidResQ X
             </h2>
             <p className="text-sm text-[#6B7280]">
-              Sign in to access your emergency coordination workspace.
+              Sign in as a citizen or open emergency SOS immediately.
             </p>
           </div>
 
-          <div className="space-y-3">
+          {/* Primary Citizen Access */}
+          <div className="p-4 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] space-y-3">
             <button
               onClick={() => void handleGoogleLogin()}
               disabled={signingIn}
-              className="w-full flex items-center justify-center gap-2.5 px-4 py-3 bg-[#17191D] hover:bg-[#25282D] text-white font-medium text-sm rounded-md transition-colors cursor-pointer disabled:opacity-60"
+              className="w-full flex items-center justify-center gap-2.5 px-4 py-3 bg-[#17191D] hover:bg-[#25282D] text-white font-semibold text-sm rounded-md transition-colors cursor-pointer disabled:opacity-60"
             >
               {signingIn ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -134,6 +159,16 @@ export function LoginPage() {
               )}
               {signingIn ? 'Authenticating...' : 'Continue with Google'}
             </button>
+
+            <Link
+              to="/sos"
+              className="w-full flex items-center justify-center gap-2 px-4 py-3 bg-[#E52B32] hover:bg-[#D02229] text-white font-semibold text-sm rounded-md transition-colors"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>Citizen SOS (No Sign-In)</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </Link>
+
             {authError && (
               <div
                 role="alert"
@@ -142,52 +177,76 @@ export function LoginPage() {
                 {authError}
               </div>
             )}
-            <p className="text-xs text-[#6B7280] text-center">
-              Verified Firebase Google Authentication with server-side RBAC enforcement.
+            <p className="text-[11px] text-[#6B7280] text-center leading-relaxed">
+              Verified Google Sign-In works for both citizens and authorized officers (RBAC enforced server-side).
             </p>
           </div>
 
-          <div className="relative">
-            <div className="absolute inset-0 flex items-center">
-              <div className="w-full border-t border-[#E5E7EB]" />
+          {/* Secondary Officer & Role Sandbox Tiles */}
+          <div className="space-y-3">
+            <div className="relative">
+              <div className="absolute inset-0 flex items-center">
+                <div className="w-full border-t border-[#E5E7EB]" />
+              </div>
+              <div className="relative flex justify-center text-[11px]">
+                <span className="bg-white px-3 font-medium text-[#6B7280]">
+                  Officer Login & Other Roles (Local Sandbox)
+                </span>
+              </div>
             </div>
-            <div className="relative flex justify-center text-xs">
-              <span className="bg-white px-3 font-medium text-[#6B7280]">
-                Demo Access (Local Sandbox)
-              </span>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {ROLE_ORDER.map((role) => {
+                const acct = DEMO_ACCOUNTS.find((a) => a.role === role);
+                if (!acct) return null;
+                const meta = ROLE_TILE_META[role];
+                const Icon = meta.icon;
+                const isOfficer = role === 'Emergency Coordinator';
+                return (
+                  <button
+                    key={role}
+                    onClick={() => handleDemoLogin(role)}
+                    title={`${role} — ${meta.short}`}
+                    aria-label={`${meta.label} (${role})`}
+                    className={`flex flex-col items-start gap-1.5 p-2.5 rounded-lg border text-left transition-colors cursor-pointer group ${
+                      isOfficer
+                        ? 'bg-[#17191D] border-[#17191D] text-white hover:bg-[#25282D]'
+                        : 'bg-white border-[#E5E7EB] text-[#17191D] hover:border-[#E52B32] hover:bg-[#FEF2F2]/40'
+                    }`}
+                  >
+                    <span
+                      className={`inline-flex w-7 h-7 rounded-md items-center justify-center ${
+                        isOfficer
+                          ? 'bg-[#E52B32] text-white'
+                          : 'bg-[#F4F5F7] text-[#4B5563] group-hover:bg-[#FEF2F2] group-hover:text-[#E52B32]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </span>
+                    <div className="min-w-0 w-full">
+                      <div
+                        className={`text-xs font-semibold truncate ${
+                          isOfficer ? 'text-white' : 'text-[#17191D] group-hover:text-[#E52B32]'
+                        }`}
+                      >
+                        {meta.label}
+                      </div>
+                      <div
+                        className={`text-[10px] truncate mt-0.5 ${
+                          isOfficer ? 'text-[#C5CAD3]' : 'text-[#6B7280]'
+                        }`}
+                      >
+                        {meta.short}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-          </div>
 
-          <div className="divide-y divide-[#E5E7EB] border border-[#E5E7EB] rounded-lg bg-[#F4F5F7] overflow-hidden">
-            {DEMO_ACCOUNTS.map((acct) => (
-              <button
-                key={acct.role}
-                onClick={() => handleDemoLogin(acct.role)}
-                className="w-full flex items-center justify-between gap-4 px-4 py-3 text-left bg-white hover:bg-[#F4F5F7] transition-colors cursor-pointer group"
-              >
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-[#17191D] group-hover:text-[#E52B32] truncate">
-                    {acct.role}
-                  </div>
-                  <div className="text-xs text-[#6B7280] truncate mt-0.5">
-                    {ROLE_SUMMARIES[acct.role]}
-                  </div>
-                </div>
-                <ArrowRight className="w-4 h-4 text-[#9CA3AF] group-hover:text-[#E52B32] shrink-0 transition-transform group-hover:translate-x-0.5" />
-              </button>
-            ))}
-          </div>
-
-          <p className="text-xs text-[#6B7280] leading-relaxed">
-            Demo roles run inside an isolated client-side sandbox and never bypass Firebase authentication or live backend authorization.
-          </p>
-          <div className="pt-2 border-t border-[#E5E7EB]">
-            <Link
-              to="/sos"
-              className="text-xs font-semibold text-[#E52B32] hover:text-[#D02229] inline-flex items-center gap-1.5"
-            >
-              Report an emergency without signing in (Citizen SOS) <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
+            <p className="text-[11px] text-[#6B7280] leading-relaxed text-center">
+              Sandbox role tiles run locally and never bypass Firebase authentication or live backend authorization.
+            </p>
           </div>
         </div>
       </div>
