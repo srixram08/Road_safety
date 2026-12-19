@@ -178,6 +178,11 @@ export function IncidentsPage() {
             ) : (
               filtered.map((inc) => {
                 const selected = activeIncident?.id === inc.id;
+                const steps = deriveMissionLifecycle(inc);
+                const liveStep =
+                  steps.find((s) => s.state === 'active') ??
+                  steps.find((s) => s.state === 'blocked') ??
+                  steps[steps.length - 1];
                 return (
                   <button
                     key={inc.id}
@@ -186,23 +191,33 @@ export function IncidentsPage() {
                       selected ? 'bg-[#F4F5F7]' : 'hover:bg-[#F9FAFB]'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-mono font-semibold text-[#17191D] tabular-nums">
+                    <div className="flex items-center justify-between text-xs gap-2">
+                      <span className="font-mono font-semibold text-[#17191D] tabular-nums inline-flex items-center gap-1.5 flex-wrap">
                         {inc.id}{' '}
                         <span className="text-[#D1D5DB]">·</span>{' '}
                         <span className={priorityColorClass(inc.priority)}>{inc.priority}</span>
+                        {inc.source === 'Citizen SOS' && (
+                          <DataSourceTag label={inc.isSimulated ? 'SIMULATED' : 'LIVE'} />
+                        )}
                       </span>
-                      <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                      <span className="font-mono text-[11px] text-[#6B7280] tabular-nums shrink-0">
                         {formatTimeShort(inc.detectedAt)}
                       </span>
                     </div>
                     <div className="text-[13px] font-semibold text-[#17191D] truncate">{inc.title}</div>
                     <div className="text-xs text-[#4B5563] truncate">{inc.locationName}</div>
-                    <div className="flex items-center gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
                       <span className={`font-medium ${incidentStatusColorClass(inc.status)}`}>{inc.status}</span>
                       <span className="text-[#D1D5DB]">·</span>
                       <span className="text-[#6B7280]">{inc.source}</span>
                     </div>
+                    {liveStep && (
+                      <div className="text-[10px] font-mono text-[#1B6EC2] bg-[#F0F7FF] border border-[#238BFF]/25 rounded px-2 py-0.5 inline-flex items-center gap-1.5">
+                        <span>Step {liveStep.stepNumber}/13</span>
+                        <span className="text-[#93C5FD]">·</span>
+                        <span className="font-sans font-medium text-[#17191D]">{liveStep.label}</span>
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -270,10 +285,22 @@ export function IncidentsPage() {
                 {/* 13-Stage Mission Lifecycle Progress Bar */}
                 {lifecycleSteps.length > 0 && (
                   <div className="pt-2 border-t border-[#E5E7EB]">
-                    <div className="flex items-center justify-between text-[11px] text-[#6B7280] mb-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6B7280] mb-1.5">
                       <span className="font-semibold text-[#17191D]">13-Stage Mission Lifecycle</span>
-                      <span className="font-mono tabular-nums">
-                        {lifecycleSteps.filter((s) => s.state === 'completed').length}/13 completed
+                      <span className="font-mono tabular-nums inline-flex items-center gap-2 flex-wrap">
+                        {(() => {
+                          const current =
+                            lifecycleSteps.find((s) => s.state === 'active') ??
+                            lifecycleSteps.find((s) => s.state === 'blocked') ??
+                            lifecycleSteps[lifecycleSteps.length - 1];
+                          return current ? (
+                            <span className="text-[#1B6EC2] font-semibold">
+                              Now: Step {current.stepNumber} — {current.label}
+                            </span>
+                          ) : null;
+                        })()}
+                        <span className="text-[#D1D5DB]">·</span>
+                        <span>{lifecycleSteps.filter((s) => s.state === 'completed').length}/13 completed</span>
                       </span>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 lg:grid-cols-13 gap-1">

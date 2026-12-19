@@ -136,7 +136,7 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
   const [locationName, setLocationName] = useState(COIMBATORE_CORRIDORS[0].name);
   const [locationSource, setLocationSource] = useState<'GPS' | 'Manual'>('Manual');
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
-  const [vehicleCount, setVehicleCount] = useState(1);
+  const [vehicleCountInput, setVehicleCountInput] = useState('1');
   const [description, setDescription] = useState('');
   const [reporterName, setReporterName] = useState('');
   const [reporterPhone, setReporterPhone] = useState('');
@@ -205,6 +205,11 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
     e.preventDefault();
     setSubmitError(null);
     setSubmitting(true);
+    const parsedVehicleCount =
+      vehicleCountInput.trim() === ''
+        ? 1
+        : Math.max(0, Math.floor(Number(vehicleCountInput) || 0));
+
     try {
       if (user?.isDemo) {
         const created = await createIncident({
@@ -214,7 +219,7 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
           lat,
           lng,
           source: 'Citizen SOS',
-          vehicleCount,
+          vehicleCount: parsedVehicleCount,
           witnessNote: description || `${accidentType} reported via Citizen SOS.`,
           verifiedByOperator: false,
           citizenReport: {
@@ -254,7 +259,7 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
           locationName,
           corridor: COIMBATORE_CORRIDORS[corridorIdx]?.corridor || locationName,
           locationSource,
-          vehicleCount,
+          vehicleCount: parsedVehicleCount,
           description,
           reporterName,
           reporterPhone,
@@ -494,10 +499,12 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
                 <span className="text-[#4B5563] font-medium">Vehicles involved</span>
                 <input
                   type="number"
-                  min={1}
-                  max={12}
-                  value={vehicleCount}
-                  onChange={(e) => setVehicleCount(Math.max(1, Number(e.target.value)))}
+                  inputMode="numeric"
+                  min={0}
+                  step={1}
+                  value={vehicleCountInput}
+                  onChange={(e) => setVehicleCountInput(e.target.value)}
+                  placeholder="Enter any count"
                   className="w-full h-9 px-2.5 bg-[#F4F5F7] border border-[#D1D5DB] rounded font-mono text-[#17191D]"
                 />
               </label>

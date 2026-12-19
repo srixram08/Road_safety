@@ -604,8 +604,17 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     const reporterPhone = String(b.reporterPhone || '').trim().slice(0, 24) || undefined;
     const locationSource: 'GPS' | 'Manual' = b.locationSource === 'GPS' ? 'GPS' : 'Manual';
 
+    const rawVehicleCount =
+      b.vehicleCount === '' || b.vehicleCount === undefined || b.vehicleCount === null
+        ? 1
+        : Number(b.vehicleCount);
+    const vehicleCount =
+      Number.isFinite(rawVehicleCount) && rawVehicleCount >= 0
+        ? Math.floor(rawVehicleCount)
+        : 1;
+
     const assessment = assessIncidentPriority({
-      vehicleCount: Math.max(1, Math.min(12, Number(b.vehicleCount || 1))),
+      vehicleCount,
       corridor,
       witnessNote: description,
       incidentType: accidentType,
@@ -632,7 +641,7 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       source: 'Citizen SOS',
       isSimulated: false,
       ownerId: `citizen:${trackingCode}`,
-      vehicleCount: Math.max(1, Math.min(12, Number(b.vehicleCount || 1))),
+      vehicleCount,
       witnessNote: description || `${accidentType} reported via Citizen SOS portal.`,
       citizenReport: {
         accidentType,
@@ -694,6 +703,79 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       locationName: inc.locationName,
       detectedAt: inc.detectedAt,
     });
+  });
+
+  // Read-only, PII-redacted live Citizen SOS feed so all officer dashboards (including sandbox views)
+  // can display real citizen reports and their current lifecycle step without exposing phone/name/photo/trackingCode.
+  app.get('/api/citizen/sos-feed', (_req, res) => {
+    const items = store.db.snapshot.incidents
+      .filter((inc) => inc.source === 'Citizen SOS')
+      .slice(0, 50)
+      .map((inc) => {
+        const amb = store.db.snapshot.ambulances.find((a) => a.id === inc.assignedAmbulanceId);
+        const hosp = store.db.snapshot.hospitals.find((h) => h.id === inc.assignedHospitalId);
+        const accidentType = inc.citizenReport?.accidentType || 'Vehicle Collision';
+        const locationSource = inc.citizenReport?.locationSource || 'Manual';
+        return {
+          id: inc.id,
+          title: inc.title,
+          locationName: inc.locationName,
+          corridor: inc.corridor,
+          lat: inc.lat,
+          lng: inc.lng,
+          detectedAt: inc.detectedAt,
+          updatedAt: inc.updatedAt,
+          priority: inc.priority,
+          status: inc.status,
+          verificationStatus: inc.verificationStatus,
+          deliveryStage: inc.deliveryStage,
+          source: 'Citizen SOS' as const,
+          isSimulated: false,
+          ownerId: 'citizen:public',
+          vehicleCount: inc.vehicleCount,
+          witnessNote: `${accidentType} reported via Citizen SOS (${locationSource} location).`,
+          assignedAmbulanceId: inc.assignedAmbulanceId,
+          assignedHospitalId: inc.assignedHospitalId,
+          missionAcceptedAt: inc.missionAcceptedAt,
+          missionAcceptedBy: inc.missionAcceptedBy,
+          hospitalNotifiedAt: inc.hospitalNotifiedAt,
+          hospitalResponse: inc.hospitalResponse
+            ? {
+                status: inc.hospitalResponse.status,
+                respondedAt: inc.hospitalResponse.respondedAt,
+                note: inc.hospitalResponse.note,
+              }
+            : undefined,
+          citizenReport: {
+            accidentType,
+            description: `${accidentType} reported via Citizen SOS (${locationSource} location).`,
+            trackingCode: 'REDACTED',
+            locationSource,
+            duplicateOfIncidentId: inc.citizenReport?.duplicateOfIncidentId,
+            cancellationRequestedAt: inc.citizenReport?.cancellationRequestedAt,
+            cancellationReason: inc.citizenReport?.cancellationRequestedAt
+              ? 'Reporter requested review.'
+              : undefined,
+          },
+          assessment: inc.assessment,
+          timeline: inc.timeline.slice(-12).map((t) => ({
+            id: t.id,
+            timestamp: t.timestamp,
+            actor: t.stage === 'Detected' ? 'Citizen Reporter' : t.actor,
+            stage: t.stage,
+            detail:
+              t.stage === 'Detected'
+                ? `${accidentType} reported via Citizen SOS (${locationSource} location).`
+                : t.stage === 'Cancellation Requested'
+                  ? 'Reporter requested cancellation — pending operator review.'
+                  : t.detail,
+          })),
+          notes: '',
+          ambulanceCallsign: amb?.callsign ?? null,
+          hospitalShortName: hosp?.shortName ?? null,
+        };
+      });
+    res.json({ incidents: items });
   });
 
   app.get('/api/citizen/sos/:code', (req, res) => {

@@ -371,6 +371,48 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isAuthenticatedServer, refreshState]);
 
+  // Keep sandbox officer dashboards updated with live, PII-redacted Citizen SOS reports & steps.
+  useEffect(() => {
+    if (!user?.isDemo || user.role === 'Vehicle User' || !snapshot.settings.connectivityOnline) return;
+    let cancelled = false;
+    const syncLiveCitizenSos = async () => {
+      try {
+        const res = await fetch('/api/citizen/sos-feed');
+        if (!res.ok) return;
+        const data = (await res.json()) as { incidents?: Incident[] };
+        if (cancelled || !Array.isArray(data.incidents) || data.incidents.length === 0) return;
+        const liveItems = data.incidents;
+        setSnapshot((prev) => {
+          const byId = new Map(prev.incidents.map((i) => [i.id, i]));
+          let changed = false;
+          for (const liveInc of liveItems) {
+            const existing = byId.get(liveInc.id);
+            if (!existing) {
+              byId.set(liveInc.id, liveInc);
+              changed = true;
+            } else if (!existing.isSimulated && new Date(liveInc.updatedAt).getTime() > new Date(existing.updatedAt).getTime()) {
+              byId.set(liveInc.id, liveInc);
+              changed = true;
+            }
+          }
+          if (!changed) return prev;
+          const merged = Array.from(byId.values()).sort(
+            (a, b) => new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime(),
+          );
+          return { ...prev, incidents: merged };
+        });
+      } catch {
+        // ignore offline/unavailable backend while staying in local sandbox
+      }
+    };
+    void syncLiveCitizenSos();
+    const timer = setInterval(() => void syncLiveCitizenSos(), 8000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [snapshot.settings.connectivityOnline, user?.isDemo, user?.role]);
+
   const refreshServerUsers = useCallback(async () => {
     if (!isAuthenticatedServer || user?.role !== 'Super Administrator') return;
     try {
@@ -708,14 +750,17 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
       const nowIso = new Date().toISOString();
       const id = `INC-${2410 + snapshot.incidents.length}`;
       const verified = Boolean(payload.verifiedByOperator);
+      const citizenReport = payload.citizenReport as Incident['citizenReport'] | undefined;
       const assessment = assessIncidentPriority({
         peakG: (payload.sensorEvidence as any)?.peakG,
         peakGyroDps: (payload.sensorEvidence as any)?.peakGyroDps,
         speedKmh: (payload.sensorEvidence as any)?.speedKmh,
-        vehicleCount: Number(payload.vehicleCount || 1),
+        vehicleCount: Number(payload.vehicleCount ?? 1),
         corridor: String(payload.corridor || 'Avinashi Road'),
         witnessNote: String(payload.witnessNote || ''),
-        manualSos: payload.source === 'Manual SOS',
+        incidentType: citizenReport?.accidentType,
+        hasPhoto: Boolean(citizenReport?.photoDataUrl),
+        manualSos: payload.source === 'Manual SOS' || payload.source === 'Citizen SOS',
         verifiedByOperator: verified,
       });
       const inc: Incident = {
@@ -735,9 +780,10 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
         deviceId: payload.deviceId as string | undefined,
         isSimulated: true,
         ownerId: user?.uid || 'demo',
-        vehicleCount: Number(payload.vehicleCount || 1),
+        vehicleCount: Number(payload.vehicleCount ?? 1),
         witnessNote: String(payload.witnessNote || ''),
         sensorEvidence: payload.sensorEvidence as Incident['sensorEvidence'],
+        citizenReport,
         assessment,
         timeline: [{ id: `tl-${Date.now()}`, timestamp: nowIso, actor: user?.displayName || 'Sandbox', stage: verified ? 'Confirmed' : 'Pending Verification', detail: 'Created in local sandbox mode.' }],
         notes: '',

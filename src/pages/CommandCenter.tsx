@@ -21,6 +21,7 @@ import {
   priorityColorClass,
 } from '../components/StatusText.tsx';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
+import { deriveMissionLifecycle } from '../lib/engines.ts';
 
 const PRIORITY_COLORS = {
   Critical: '#E52B32',
@@ -164,6 +165,11 @@ export function CommandCenter() {
             {snapshot.incidents.map((inc) => {
               const amb = snapshot.ambulances.find((a) => a.id === inc.assignedAmbulanceId);
               const hosp = snapshot.hospitals.find((h) => h.id === inc.assignedHospitalId);
+              const steps = deriveMissionLifecycle(inc);
+              const liveStep =
+                steps.find((s) => s.state === 'active') ??
+                steps.find((s) => s.state === 'blocked') ??
+                steps[steps.length - 1];
               return (
                 <button
                   key={inc.id}
@@ -174,12 +180,15 @@ export function CommandCenter() {
                   className="w-full text-left px-4 py-3 hover:bg-[#F4F5F7] transition-colors cursor-pointer space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-mono font-semibold text-[#17191D] tabular-nums">
+                    <span className="font-mono font-semibold text-[#17191D] tabular-nums inline-flex items-center gap-1.5 flex-wrap">
                       {inc.id}{' '}
                       <span className="text-[#D1D5DB]">·</span>{' '}
                       <span className={priorityColorClass(inc.priority)}>{inc.priority}</span>
+                      {inc.source === 'Citizen SOS' && (
+                        <DataSourceTag label={inc.isSimulated ? 'SIMULATED' : 'LIVE'} />
+                      )}
                     </span>
-                    <span className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                    <span className="font-mono text-[11px] text-[#6B7280] tabular-nums shrink-0">
                       {formatRelativeMin(inc.detectedAt)}
                     </span>
                   </div>
@@ -196,6 +205,13 @@ export function CommandCenter() {
                       </>
                     )}
                   </div>
+                  {liveStep && (
+                    <div className="text-[10px] font-mono text-[#1B6EC2] bg-[#F0F7FF] border border-[#238BFF]/25 rounded px-2 py-0.5 inline-flex items-center gap-1.5">
+                      <span>Step {liveStep.stepNumber}/13</span>
+                      <span className="text-[#93C5FD]">·</span>
+                      <span className="font-sans font-medium text-[#17191D]">{liveStep.label}</span>
+                    </div>
+                  )}
                 </button>
               );
             })}
