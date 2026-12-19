@@ -1,0 +1,214 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function validDocId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 128 && docId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function verifiedEmail() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function hasAdminAccess() {
+      return verifiedEmail() && (
+        request.auth.token.email == '71382502170.sriram@sritcbe.ac.in' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function validProfileData(d) {
+      return d.keys().hasAll(['uid', 'displayName', 'role']) &&
+        d.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'department', 'updatedAt']) &&
+        d.uid is string && d.uid.size() > 0 && d.uid.size() <= 128 &&
+        d.displayName is string && d.displayName.size() > 0 && d.displayName.size() <= 120 &&
+        (!('email' in d) || (d.email is string && d.email.size() <= 180)) &&
+        d.role in [
+          'Super Administrator',
+          'Emergency Coordinator',
+          'Ambulance Operator',
+          'Hospital Administrator',
+          'First Responder',
+          'Vehicle User'
+        ] &&
+        (!('department' in d) || (d.department is string && d.department.size() <= 120)) &&
+        (!('updatedAt' in d) || d.updatedAt is timestamp || (d.updatedAt is string && d.updatedAt.size() <= 64));
+    }
+
+    function validIncidentData(d) {
+      return d.keys().hasAll([
+          'id', 'title', 'locationName', 'lat', 'lng', 'priority',
+          'status', 'verificationStatus', 'ownerId', 'isSimulated'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'title', 'locationName', 'lat', 'lng', 'priority',
+          'status', 'verificationStatus', 'ownerId', 'assignedAmbulanceId',
+          'assignedHospitalId', 'source', 'isSimulated', 'notes', 'updatedAt'
+        ]) &&
+        validDocId(d.id) &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 160 &&
+        d.locationName is string && d.locationName.size() > 0 && d.locationName.size() <= 180 &&
+        d.lat is number && d.lat >= -90 && d.lat <= 90 &&
+        d.lng is number && d.lng >= -180 && d.lng <= 180 &&
+        d.priority in ['Critical', 'High', 'Moderate', 'Low'] &&
+        d.status in [
+          'Detected', 'Pending Verification', 'Confirmed', 'Dispatched',
+          'En Route', 'At Incident', 'Transporting Patient', 'At Hospital',
+          'Resolved', 'False Alarm'
+        ] &&
+        d.verificationStatus in ['Unverified', 'Pending', 'Verified', 'Cancelled'] &&
+        d.ownerId is string && d.ownerId.size() > 0 && d.ownerId.size() <= 128 &&
+        d.isSimulated is bool &&
+        (!('assignedAmbulanceId' in d) || (d.assignedAmbulanceId is string && d.assignedAmbulanceId.size() <= 64)) &&
+        (!('assignedHospitalId' in d) || (d.assignedHospitalId is string && d.assignedHospitalId.size() <= 64)) &&
+        (!('source' in d) || (d.source is string && d.source.size() <= 64)) &&
+        (!('notes' in d) || (d.notes is string && d.notes.size() <= 1000)) &&
+        (!('updatedAt' in d) || d.updatedAt is timestamp || (d.updatedAt is string && d.updatedAt.size() <= 64));
+    }
+
+    function validDeviceData(d) {
+      return d.keys().hasAll(['id', 'vehicleLabel', 'plateNumber', 'mode', 'status', 'ownerId']) &&
+        d.keys().hasOnly([
+          'id', 'vehicleLabel', 'plateNumber', 'mode', 'status',
+          'ownerId', 'impactThresholdG', 'gyroThresholdDps'
+        ]) &&
+        validDocId(d.id) &&
+        d.vehicleLabel is string && d.vehicleLabel.size() > 0 && d.vehicleLabel.size() <= 120 &&
+        d.plateNumber is string && d.plateNumber.size() > 0 && d.plateNumber.size() <= 40 &&
+        d.mode in ['Simulation', 'Hardware'] &&
+        d.status in ['Online', 'Offline', 'Alert'] &&
+        d.ownerId is string && d.ownerId.size() > 0 && d.ownerId.size() <= 128 &&
+        (!('impactThresholdG' in d) || (d.impactThresholdG is number && d.impactThresholdG >= 1 && d.impactThresholdG <= 16)) &&
+        (!('gyroThresholdDps' in d) || (d.gyroThresholdDps is number && d.gyroThresholdDps >= 20 && d.gyroThresholdDps <= 1000));
+    }
+
+    function validAuditData(d) {
+      return d.keys().hasAll(['id', 'actorId', 'action', 'summary']) &&
+        d.keys().hasOnly(['id', 'actorId', 'actorRole', 'action', 'targetId', 'summary', 'timestamp']) &&
+        validDocId(d.id) &&
+        d.actorId is string && d.actorId.size() > 0 && d.actorId.size() <= 128 &&
+        d.action is string && d.action.size() > 0 && d.action.size() <= 120 &&
+        d.summary is string && d.summary.size() > 0 && d.summary.size() <= 400 &&
+        (!('actorRole' in d) || (d.actorRole is string && d.actorRole.size() <= 64)) &&
+        (!('targetId' in d) || (d.targetId is string && d.targetId.size() <= 128)) &&
+        (!('timestamp' in d) || d.timestamp is timestamp || (d.timestamp is string && d.timestamp.size() <= 64));
+    }
+
+    function validConfigData(d) {
+      return d.keys().hasAll(['ownerId', 'verificationCountdownSec', 'impactThresholdG', 'gyroThresholdDps', 'osrmEnabled']) &&
+        d.keys().hasOnly(['ownerId', 'verificationCountdownSec', 'impactThresholdG', 'gyroThresholdDps', 'osrmEnabled', 'updatedAt']) &&
+        d.ownerId is string && d.ownerId.size() > 0 && d.ownerId.size() <= 128 &&
+        d.verificationCountdownSec is number && d.verificationCountdownSec >= 5 && d.verificationCountdownSec <= 120 &&
+        d.impactThresholdG is number && d.impactThresholdG >= 1 && d.impactThresholdG <= 16 &&
+        d.gyroThresholdDps is number && d.gyroThresholdDps >= 20 && d.gyroThresholdDps <= 1000 &&
+        d.osrmEnabled is bool &&
+        (!('updatedAt' in d) || d.updatedAt is timestamp || (d.updatedAt is string && d.updatedAt.size() <= 64));
+    }
+
+    match /admins/{adminId} {
+      allow get: if validDocId(adminId) && (isSelf(adminId) || hasAdminAccess());
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if validDocId(userId) && (isSelf(userId) || hasAdminAccess());
+      allow list: if hasAdminAccess();
+      allow create: if validDocId(userId) && verifiedEmail() && isSelf(userId) &&
+        validProfileData(request.resource.data) &&
+        request.resource.data.uid == request.auth.uid &&
+        (hasAdminAccess() || request.resource.data.role == 'Vehicle User');
+      allow update: if validDocId(userId) && verifiedEmail() &&
+        validProfileData(request.resource.data) &&
+        request.resource.data.uid == resource.data.uid && (
+          hasAdminAccess() || (
+            isSelf(userId) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'department', 'updatedAt'])
+          )
+        );
+      allow delete: if validDocId(userId) && hasAdminAccess();
+    }
+
+    match /incidents/{incidentId} {
+      allow get: if validDocId(incidentId) && signedIn() && (resource.data.ownerId == request.auth.uid || hasAdminAccess());
+      allow list: if signedIn() && (resource.data.ownerId == request.auth.uid || hasAdminAccess());
+      allow create: if validDocId(incidentId) && verifiedEmail() &&
+        validIncidentData(request.resource.data) &&
+        request.resource.data.id == incidentId &&
+        request.resource.data.ownerId == request.auth.uid;
+      allow update: if validDocId(incidentId) && verifiedEmail() &&
+        validIncidentData(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerId == resource.data.ownerId && (
+          hasAdminAccess() || (
+            resource.data.ownerId == request.auth.uid &&
+            !(resource.data.status in ['Resolved', 'False Alarm']) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'priority', 'status', 'verificationStatus',
+              'assignedAmbulanceId', 'assignedHospitalId', 'notes', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if validDocId(incidentId) && hasAdminAccess();
+    }
+
+    match /devices/{deviceId} {
+      allow get: if validDocId(deviceId) && signedIn() && (resource.data.ownerId == request.auth.uid || hasAdminAccess());
+      allow list: if signedIn() && (resource.data.ownerId == request.auth.uid || hasAdminAccess());
+      allow create: if validDocId(deviceId) && verifiedEmail() &&
+        validDeviceData(request.resource.data) &&
+        request.resource.data.id == deviceId &&
+        request.resource.data.ownerId == request.auth.uid;
+      allow update: if validDocId(deviceId) && verifiedEmail() &&
+        validDeviceData(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerId == resource.data.ownerId && (
+          hasAdminAccess() || (
+            resource.data.ownerId == request.auth.uid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'vehicleLabel', 'plateNumber', 'mode', 'status',
+              'impactThresholdG', 'gyroThresholdDps'
+            ])
+          )
+        );
+      allow delete: if validDocId(deviceId) && (hasAdminAccess() || (verifiedEmail() && resource.data.ownerId == request.auth.uid));
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if validDocId(logId) && signedIn() && (resource.data.actorId == request.auth.uid || hasAdminAccess());
+      allow list: if signedIn() && (resource.data.actorId == request.auth.uid || hasAdminAccess());
+      allow create: if validDocId(logId) && verifiedEmail() &&
+        validAuditData(request.resource.data) &&
+        request.resource.data.id == logId &&
+        request.resource.data.actorId == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /settings/{userId} {
+      allow get: if validDocId(userId) && isSelf(userId);
+      allow list: if false;
+      allow create: if validDocId(userId) && verifiedEmail() && isSelf(userId) &&
+        validConfigData(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid;
+      allow update: if validDocId(userId) && verifiedEmail() && isSelf(userId) &&
+        validConfigData(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'verificationCountdownSec', 'impactThresholdG', 'gyroThresholdDps', 'osrmEnabled', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

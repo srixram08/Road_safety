@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator profile and role assignment for RapidResQ X.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "role": {
+          "type": "string",
+          "enum": [
+            "Super Administrator",
+            "Emergency Coordinator",
+            "Ambulance Operator",
+            "Hospital Administrator",
+            "First Responder",
+            "Vehicle User"
+          ]
+        },
+        "department": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role"]
+    },
+    "Incident": {
+      "title": "Incident",
+      "description": "Emergency road incident synchronized across command center modules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "locationName": { "type": "string", "maxLength": 180 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "priority": { "type": "string", "enum": ["Critical", "High", "Moderate", "Low"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Detected",
+            "Pending Verification",
+            "Confirmed",
+            "Dispatched",
+            "En Route",
+            "At Incident",
+            "Transporting Patient",
+            "At Hospital",
+            "Resolved",
+            "False Alarm"
+          ]
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["Unverified", "Pending", "Verified", "Cancelled"]
+        },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "assignedAmbulanceId": { "type": "string", "maxLength": 64 },
+        "assignedHospitalId": { "type": "string", "maxLength": 64 },
+        "source": { "type": "string", "maxLength": 64 },
+        "isSimulated": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "locationName", "lat", "lng", "priority", "status", "verificationStatus", "ownerId", "isSimulated"]
+    },
+    "SensorDevice": {
+      "title": "SensorDevice",
+      "description": "ESP32 and MPU6050 vehicle sensor node configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "vehicleLabel": { "type": "string", "maxLength": 120 },
+        "plateNumber": { "type": "string", "maxLength": 40 },
+        "mode": { "type": "string", "enum": ["Simulation", "Hardware"] },
+        "status": { "type": "string", "enum": ["Online", "Offline", "Alert"] },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "impactThresholdG": { "type": "number" },
+        "gyroThresholdDps": { "type": "number" }
+      },
+      "required": ["id", "vehicleLabel", "plateNumber", "mode", "status", "ownerId"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only operational audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorRole": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 120 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "action", "summary"]
+    },
+    "WorkspaceSnapshot": {
+      "title": "WorkspaceSnapshot",
+      "description": "Owner-scoped saved settings and simulation preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "verificationCountdownSec": { "type": "number" },
+        "impactThresholdG": { "type": "number" },
+        "gyroThresholdDps": { "type": "number" },
+        "osrmEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "verificationCountdownSec", "impactThresholdG", "gyroThresholdDps", "osrmEnabled"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Operator profile and role assignments scoped strictly to owner or administrator."
+    },
+    "/incidents/{incidentId}": {
+      "schema": { "$ref": "Incident" },
+      "description": "Live emergency incidents owned by creator or managed by authorized administrators."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "SensorDevice" },
+      "description": "Registered ESP32 and MPU6050 sensor devices."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Append-only security and operational audit records."
+    },
+    "/settings/{userId}": {
+      "schema": { "$ref": "WorkspaceSnapshot" },
+      "description": "Per-operator configuration and detection engine thresholds."
+    }
+  }
+}

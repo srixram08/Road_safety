@@ -1,0 +1,6 @@
+{
+  "name": "RapidResQ X",
+  "description": "AI-Driven Predictive Road Safety and Intelligent Emergency Coordination Ecosystem connecting accident detection, explainable AI priority assessment, ambulance dispatch, hospital matching, route intelligence, Digital Twin simulation, and predictive analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
