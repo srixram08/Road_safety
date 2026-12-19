@@ -1,4 +1,4 @@
-import type { AmbulanceStatus, IncidentPriority, IncidentStatus } from '../types/ecosystem.ts';
+import type { AmbulanceStatus, DataTransparencyLabel, IncidentPriority, IncidentStatus } from '../types/ecosystem.ts';
 
 export function priorityColorClass(priority: IncidentPriority): string {
   switch (priority) {
@@ -25,6 +25,39 @@ export function ambulanceStatusColorClass(status: AmbulanceStatus): string {
   if (status === 'Available') return 'text-[#187A50]';
   if (status === 'Unavailable') return 'text-[#6B7280]';
   return 'text-[#1B6EC2]';
+}
+
+export function dataLabelColorClass(label: DataTransparencyLabel): string {
+  switch (label) {
+    case 'LIVE':
+      return 'text-[#187A50]';
+    case 'SIMULATED':
+      return 'text-[#B86E00]';
+    case 'RULE-BASED':
+    case 'ML BASELINE':
+      return 'text-[#1B6EC2]';
+    case 'PENDING':
+      return 'text-[#B86E00]';
+    case 'OFFLINE':
+    case 'UNAVAILABLE':
+      return 'text-[#6B7280]';
+  }
+}
+
+export function DataSourceTag({
+  label,
+  className = '',
+}: {
+  label: DataTransparencyLabel;
+  className?: string;
+}) {
+  return (
+    <span
+      className={`font-mono text-[10px] font-semibold tracking-wider uppercase whitespace-nowrap ${dataLabelColorClass(label)} ${className}`}
+    >
+      [{label}]
+    </span>
+  );
 }
 
 export function formatTimeShort(iso: string): string {

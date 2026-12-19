@@ -38,6 +38,7 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { path: '/', label: 'Command Center', icon: LayoutDashboard, group: 'Operations' },
   { path: '/incidents', label: 'Live Incidents', icon: AlertOctagon, group: 'Operations' },
+  { path: '/sos-portal', label: 'Citizen SOS', icon: ShieldAlert, group: 'Operations' },
   { path: '/detection', label: 'Accident Detection', icon: Radio, group: 'Operations' },
   { path: '/fleet', label: 'Ambulance Fleet', icon: Ambulance, group: 'Operations' },
   { path: '/hospitals', label: 'Hospital Network', icon: Building2, group: 'Operations' },
@@ -259,7 +260,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Main area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Crisp White Top Header */}
-        <header className="h-14 px-4 lg:px-6 flex items-center justify-between gap-4 border-b border-[#E5E7EB] bg-white shrink-0">
+        <header className="relative z-40 h-14 px-4 lg:px-6 flex items-center justify-between gap-4 border-b border-[#E5E7EB] bg-white shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setSidebarOpen(true)}
@@ -446,7 +447,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         {/* Scrollable page body */}
-        <main className="flex-1 overflow-y-auto p-4 lg:p-6">
+        <main className="relative z-0 flex-1 overflow-y-auto p-4 lg:p-6">
           <div className="max-w-[1440px] mx-auto">{children}</div>
         </main>
       </div>

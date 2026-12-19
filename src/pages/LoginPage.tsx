@@ -180,6 +180,14 @@ export function LoginPage() {
           <p className="text-xs text-[#6B7280] leading-relaxed">
             Demo roles run inside an isolated client-side sandbox and never bypass Firebase authentication or live backend authorization.
           </p>
+          <div className="pt-2 border-t border-[#E5E7EB]">
+            <Link
+              to="/sos"
+              className="text-xs font-semibold text-[#E52B32] hover:text-[#D02229] inline-flex items-center gap-1.5"
+            >
+              Report an emergency without signing in (Citizen SOS) <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
         </div>
       </div>
     </div>

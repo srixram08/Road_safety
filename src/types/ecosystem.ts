@@ -22,6 +22,34 @@ export type IncidentStatus =
 
 export type VerificationStatus = 'Unverified' | 'Pending' | 'Verified' | 'Cancelled';
 
+export type DataTransparencyLabel =
+  | 'LIVE'
+  | 'SIMULATED'
+  | 'RULE-BASED'
+  | 'ML BASELINE'
+  | 'OFFLINE'
+  | 'PENDING'
+  | 'UNAVAILABLE';
+
+export interface CitizenReportDetails {
+  accidentType:
+    | 'Vehicle Collision'
+    | 'Two-Wheeler / Pedestrian'
+    | 'Rollover'
+    | 'Multi-Vehicle Pileup'
+    | 'Fire / Smoke'
+    | 'Medical Distress / SOS';
+  reporterName?: string;
+  reporterPhone?: string;
+  description: string;
+  photoDataUrl?: string;
+  trackingCode: string;
+  locationSource: 'GPS' | 'Manual';
+  duplicateOfIncidentId?: string;
+  cancellationRequestedAt?: string;
+  cancellationReason?: string;
+}
+
 export type EventDeliveryStage =
   | 'Detected'
   | 'Pending Verification'
@@ -76,6 +104,17 @@ export interface SensorTelemetry {
   eventType: 'Nominal' | 'Hard Braking' | 'Side Impact' | 'Frontal Collision' | 'Rollover Risk' | 'Manual SOS';
 }
 
+export interface DeviceCalibration {
+  accelOffsetX: number;
+  accelOffsetY: number;
+  accelOffsetZ: number;
+  gyroOffsetX: number;
+  gyroOffsetY: number;
+  gyroOffsetZ: number;
+  calibratedAt: string;
+  calibratedBy?: string;
+}
+
 export interface SensorDevice {
   id: string;
   vehicleLabel: string;
@@ -88,7 +127,13 @@ export interface SensorDevice {
   lastSeenAt: string;
   lat: number;
   lng: number;
-  batteryPct: number;
+  batteryPct: number | null;
+  gsmSignalPct?: number | null;
+  gpsFix?: boolean | null;
+  heartbeatCount?: number;
+  disconnectTimeoutSec?: number;
+  disconnectedAlertSent?: boolean;
+  calibration?: DeviceCalibration;
   ownerId: string;
 }
 
@@ -105,18 +150,38 @@ export interface PriorityAssessment {
   explanation: string;
   disclaimer: string;
   assessedAt: string;
+  modelTier?: 'RULE-BASED' | 'ML BASELINE';
+  evidenceSummary?: string;
   overriddenBy?: string;
+  overrideReason?: string;
 }
 
 export interface RouteOption {
   id: string;
-  label: 'Fastest Route' | 'Alternative Route';
+  label: 'Fastest Route' | 'Alternative Route' | 'Hazard-Avoidance Bypass';
   distanceKm: number;
   etaMinutes: number;
-  trafficStatus: 'Simulated Light' | 'Simulated Moderate' | 'Simulated Heavy' | 'OSRM Live Geometry';
+  trafficStatus: 'Simulated Light' | 'Simulated Moderate' | 'Simulated Heavy' | 'OSRM Live Geometry' | 'Traffic Unavailable';
   coordinates: [number, number][]; // [lat, lng]
   source: 'OSRM' | 'Local Corridor Fallback';
   corridorName: string;
+  hazardsCrossed?: number;
+  avoidsClosures?: boolean;
+  closurePenaltyMin?: number;
+  trafficProvider?: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE';
+  routeRank?: number;
+}
+
+export interface RoadClosure {
+  id: string;
+  label: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  reason: string;
+  active: boolean;
+  createdAt: string;
+  createdBy: string;
 }
 
 export interface Ambulance {
@@ -162,9 +227,12 @@ export interface Hospital {
   contactPhone: string;
   edReadiness: 'Ready' | 'Busy' | 'Diversion';
   capabilities: string[];
+  specialistsAvailable?: string[];
   icuBedsAvailable: number | null; // null when unverified
   erBaysAvailable: number | null; // null when unverified
+  totalBedsAvailable?: number | null;
   resourcesVerified: boolean;
+  dataOrigin?: 'SIMULATED' | 'VERIFIED_STAFF' | 'EXTERNAL_API';
   lastVerifiedAt: string;
   acceptanceStatus: 'Accepting' | 'Conditional' | 'Closed';
   isDemoRecord: boolean;
@@ -177,8 +245,15 @@ export interface HospitalMatchCandidate {
   distanceKm: number;
   etaMinutes: number;
   capabilityMatchPct: number;
+  specialistMatchPct?: number;
+  edReadiness?: 'Ready' | 'Busy' | 'Diversion';
+  icuBedsAvailable?: number | null;
+  erBaysAvailable?: number | null;
+  totalBedsAvailable?: number | null;
   resourcesVerified: boolean;
+  dataOrigin?: 'SIMULATED' | 'VERIFIED_STAFF' | 'EXTERNAL_API';
   acceptanceStatus: 'Accepting' | 'Conditional' | 'Closed';
+  eligible?: boolean;
   reasons: string[];
 }
 
@@ -212,12 +287,13 @@ export interface Incident {
   status: IncidentStatus;
   verificationStatus: VerificationStatus;
   deliveryStage: EventDeliveryStage;
-  source: 'ESP32 Simulation' | 'ESP32 Hardware' | 'Manual SOS' | 'Operator Entry';
+  source: 'ESP32 Simulation' | 'ESP32 Hardware' | 'Manual SOS' | 'Operator Entry' | 'Citizen SOS';
   deviceId?: string;
   isSimulated: boolean;
   ownerId: string;
   vehicleCount: number;
   witnessNote: string;
+  citizenReport?: CitizenReportDetails;
   sensorEvidence?: {
     peakG: number;
     peakGyroDps: number;
@@ -229,12 +305,26 @@ export interface Incident {
   assessment: PriorityAssessment;
   assignedAmbulanceId?: string;
   assignedHospitalId?: string;
+  rejectedHospitalIds?: string[];
+  missionAcceptedAt?: string;
+  missionAcceptedBy?: string;
+  hospitalNotifiedAt?: string;
+  hospitalArrivalNotifiedAt?: string;
+  selectedRouteId?: string;
   hospitalResponse?: HospitalResponseRecord;
   activeRoute?: RouteOption;
   altRoute?: RouteOption;
   hospitalRoute?: RouteOption;
   timeline: IncidentTimelineEntry[];
   notes: string;
+}
+
+export interface MissionLifecycleStep {
+  stepNumber: number;
+  key: string;
+  label: string;
+  state: 'completed' | 'active' | 'pending' | 'blocked';
+  detail?: string;
 }
 
 export interface FirstResponder {
@@ -294,8 +384,12 @@ export interface JointDispatchOption {
   hospitalId: string;
   hospitalName: string;
   routeLabel: string;
+  ambulanceDistanceKm?: number;
+  hospitalDistanceKm?: number;
+  totalDistanceKm?: number;
   ambulanceTravelMin: number;
   hospitalTravelMin: number;
+  trafficPenalty?: number;
   suitabilityPct: number;
   suitabilityPenalty: number;
   resourceConstraintPenalty: number;
@@ -374,6 +468,25 @@ export interface AuditLogEntry {
   summary: string;
 }
 
+export type NotificationChannel = 'in_app' | 'email' | 'sms' | 'push';
+
+export type NotificationCategory =
+  | 'control_room'
+  | 'ambulance_assignment'
+  | 'hospital_arrival'
+  | 'hospital_rejection'
+  | 'first_responder'
+  | 'breakdown'
+  | 'escalation'
+  | 'device_disconnect';
+
+export type NotificationDeliveryState =
+  | 'Queued'
+  | 'Delivered'
+  | 'Retrying'
+  | 'Failed'
+  | 'Provider Unavailable';
+
 export interface NotificationItem {
   id: string;
   timestamp: string;
@@ -382,6 +495,20 @@ export interface NotificationItem {
   message: string;
   incidentId?: string;
   read: boolean;
+  channel?: NotificationChannel;
+  category?: NotificationCategory;
+  deliveryState?: NotificationDeliveryState;
+  retryCount?: number;
+  dedupKey?: string;
+  recipientRole?: UserRole;
+  targetId?: string;
+}
+
+export interface NotificationProviderStatus {
+  channel: NotificationChannel;
+  configured: boolean;
+  providerName: string;
+  statusLabel: 'LIVE' | 'UNAVAILABLE';
 }
 
 export interface SystemSettings {
@@ -445,6 +572,7 @@ export interface EcosystemSnapshot {
   devices: SensorDevice[];
   responders: FirstResponder[];
   hazards: HazardZone[];
+  roadClosures?: RoadClosure[];
   hotspots: RoadRiskHotspot[];
   auditLogs: AuditLogEntry[];
   notifications: NotificationItem[];

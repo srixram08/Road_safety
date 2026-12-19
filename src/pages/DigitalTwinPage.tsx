@@ -9,8 +9,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Pause, Play, RotateCcw } from 'lucide-react';
+import { Box, Map as MapIcon, Pause, Play, RotateCcw } from 'lucide-react';
 import { EmergencyMap } from '../components/EmergencyMap.tsx';
+import { DigitalTwinScene } from '../components/three/DigitalTwinScene.tsx';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
 import type { DigitalTwinScenarioResult, IncidentPriority } from '../types/ecosystem.ts';
 import { buildCorridorCoordinates, sampleRoutePosition } from '../lib/engines.ts';
@@ -35,16 +36,17 @@ export function DigitalTwinPage() {
   const [networkOutage, setNetworkOutage] = useState(false);
   const [ambulanceBreakdown, setAmbulanceBreakdown] = useState(true);
   const [hospitalRejection, setHospitalRejection] = useState(true);
-  const [playing, setPlaying] = useState(false);
+  const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
+  const [playing, setPlaying] = useState(true);
   const [tick, setTick] = useState(0);
 
   const activeResult = simulationResults[0] ?? null;
 
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || viewMode !== '2d') return;
     const id = setInterval(() => setTick((t) => (t + 0.04) % 1), 180);
     return () => clearInterval(id);
-  }, [playing]);
+  }, [playing, viewMode]);
 
   const twinCorridor = buildCorridorCoordinates(
     [COIMBATORE_CORRIDORS[1].lat, COIMBATORE_CORRIDORS[1].lng],
@@ -100,6 +102,16 @@ export function DigitalTwinPage() {
       ]
     : [];
 
+  const timeSavedMin = activeResult
+    ? Number((activeResult.nearestStrategy.totalResponseMin - activeResult.intelligentStrategy.totalResponseMin).toFixed(2))
+    : 0;
+  const timeSavedPct = activeResult && activeResult.nearestStrategy.totalResponseMin > 0
+    ? Math.round((timeSavedMin / activeResult.nearestStrategy.totalResponseMin) * 100)
+    : 0;
+  const suitGain = activeResult
+    ? activeResult.intelligentStrategy.suitabilityPct - activeResult.nearestStrategy.suitabilityPct
+    : 0;
+
   const handleStart = async () => {
     setPlaying(true);
     setTick(0);
@@ -122,12 +134,30 @@ export function DigitalTwinPage() {
           <strong className="text-[#1B6EC2]">Intelligent Ambulance-Hospital-Route Optimization</strong>. All outcomes are simulated.
         </p>
         <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-md border border-[#D1D5DB] overflow-hidden bg-white">
+            <button
+              onClick={() => setViewMode('3d')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                viewMode === '3d' ? 'bg-[#17191D] text-white' : 'text-[#4B5563] hover:bg-[#F4F5F7]'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" /> 3D Twin
+            </button>
+            <button
+              onClick={() => setViewMode('2d')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
+                viewMode === '2d' ? 'bg-[#17191D] text-white' : 'text-[#4B5563] hover:bg-[#F4F5F7]'
+              }`}
+            >
+              <MapIcon className="w-3.5 h-3.5" /> 2D Map
+            </button>
+          </div>
           <button
             onClick={() => setPlaying((p) => !p)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-[#D1D5DB] text-[#17191D] hover:bg-[#F4F5F7] rounded-md cursor-pointer"
           >
             {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {playing ? 'Pause Replay' : 'Play Replay'}
+            {playing ? 'Pause' : 'Play'}
           </button>
           <button
             onClick={() => {
@@ -231,121 +261,160 @@ export function DigitalTwinPage() {
           </div>
         </section>
 
-        {/* Twin map */}
+        {/* Twin viewport (3D interactive Three.js or 2D Leaflet) */}
         <section className="lg:col-span-8">
-          <EmergencyMap
-            ambulances={simAmbulances}
-            hospitals={snapshot.hospitals}
-            incidents={snapshot.incidents.slice(0, incidentCount)}
-            routes={[
-              {
-                route: {
-                  id: 'twin-r1',
-                  label: 'Fastest Route',
-                  distanceKm: 4.8,
-                  etaMinutes: 7,
-                  trafficStatus: 'Simulated Moderate',
-                  coordinates: twinBypass,
-                  source: 'Local Corridor Fallback',
-                  corridorName: 'Intelligent Bypass',
+          {viewMode === '3d' ? (
+            <DigitalTwinScene
+              incidentCount={incidentCount}
+              trafficLevel={trafficLevel}
+              networkOutage={networkOutage}
+              ambulanceBreakdown={ambulanceBreakdown}
+              hospitalRejection={hospitalRejection}
+              playing={playing}
+              heightClass="h-[370px] lg:h-[400px]"
+              showDock
+            />
+          ) : (
+            <EmergencyMap
+              ambulances={simAmbulances}
+              hospitals={snapshot.hospitals}
+              incidents={snapshot.incidents.slice(0, incidentCount)}
+              routes={[
+                {
+                  route: {
+                    id: 'twin-r1',
+                    label: 'Fastest Route',
+                    distanceKm: 4.8,
+                    etaMinutes: 7,
+                    trafficStatus: 'Simulated Moderate',
+                    coordinates: twinBypass,
+                    source: 'Local Corridor Fallback',
+                    corridorName: 'Intelligent Bypass',
+                  },
+                  color: '#238BFF',
                 },
-                color: '#238BFF',
-              },
-              {
-                route: {
-                  id: 'twin-r2',
-                  label: 'Alternative Route',
-                  distanceKm: 4.2,
-                  etaMinutes: 9,
-                  trafficStatus: 'Simulated Heavy',
-                  coordinates: twinCorridor,
-                  source: 'Local Corridor Fallback',
-                  corridorName: 'Direct Nearest Corridor',
+                {
+                  route: {
+                    id: 'twin-r2',
+                    label: 'Alternative Route',
+                    distanceKm: 4.2,
+                    etaMinutes: 9,
+                    trafficStatus: 'Simulated Heavy',
+                    coordinates: twinCorridor,
+                    source: 'Local Corridor Fallback',
+                    corridorName: 'Direct Nearest Corridor',
+                  },
+                  color: '#F0A52B',
+                  dashed: true,
                 },
-                color: '#F0A52B',
-                dashed: true,
-              },
-            ]}
-            heightClass="h-[370px]"
-          />
+              ]}
+              heightClass="h-[370px] lg:h-[400px]"
+            />
+          )}
         </section>
       </div>
 
-      {/* Results & Comparison */}
+      {/* Results & measurable before-and-after deltas */}
       {!activeResult ? (
         <div className="bg-white border border-[#E5E7EB] rounded-lg p-8 text-center text-sm text-[#6B7280] shadow-xs">
           Configure a scenario above and click <span className="text-[#17191D] font-semibold">Run Digital Twin Comparison</span> to generate side-by-side simulated performance metrics.
         </div>
       ) : (
-        <div className="grid lg:grid-cols-12 gap-5">
-          <section className="lg:col-span-6 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-[#17191D]">Strategy comparison (simulated)</h2>
-              <span className="text-[11px] text-[#6B7280]">{activeResult.scenarioName}</span>
-            </div>
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={comparisonData}>
-                  <CartesianGrid stroke="#E5E7EB" strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="metric" stroke="#6B7280" fontSize={11} tickLine={false} axisLine={false} />
-                  <YAxis stroke="#6B7280" fontSize={11} tickLine={false} axisLine={false} width={30} />
-                  <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
-                  <Legend wrapperStyle={{ fontSize: 12 }} />
-                  <Bar dataKey="Nearest" fill="#F0A52B" radius={[3, 3, 0, 0]} name="Nearest Ambulance" />
-                  <Bar dataKey="Intelligent" fill="#238BFF" radius={[3, 3, 0, 0]} name="Intelligent Optimization" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-[#E5E7EB] text-xs">
-              <div className="space-y-1">
-                <div className="text-[#B86E00] font-bold">
-                  Nearest Ambulance · {activeResult.nearestStrategy.completionStatus ?? 'Complete'}
-                </div>
-                <div className="font-mono text-[#17191D] tabular-nums">
-                  Dispatch {activeResult.nearestStrategy.dispatchSec}s · Suit. {activeResult.nearestStrategy.suitabilityPct}%
-                </div>
-                <div className="font-mono text-[11px] text-[#6B7280] tabular-nums">
-                  Util {activeResult.nearestStrategy.resourceUtilizationPct ?? 0}% · Unserved {activeResult.nearestStrategy.unservedIncidents ?? 0}
-                </div>
+        <div className="space-y-4">
+          <div className="grid sm:grid-cols-3 gap-4">
+            <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 shadow-xs">
+              <div className="text-[11px] font-semibold text-[#6B7280] uppercase">Simulated response time saved</div>
+              <div className="text-2xl font-bold font-mono text-[#187A50] mt-1">
+                {timeSavedMin > 0 ? `-${timeSavedMin}m (${timeSavedPct}%)` : `${timeSavedMin}m`}
               </div>
-              <div className="space-y-1">
-                <div className="text-[#1B6EC2] font-bold">
-                  Intelligent Optimization · {activeResult.intelligentStrategy.completionStatus ?? 'Complete'}
-                </div>
-                <div className="font-mono text-[#17191D] tabular-nums">
-                  Dispatch {activeResult.intelligentStrategy.dispatchSec}s · Suit. {activeResult.intelligentStrategy.suitabilityPct}%
-                </div>
-                <div className="font-mono text-[11px] text-[#6B7280] tabular-nums">
-                  Util {activeResult.intelligentStrategy.resourceUtilizationPct ?? 0}% · Unserved {activeResult.intelligentStrategy.unservedIncidents ?? 0}
-                </div>
-              </div>
+              <div className="text-[11px] text-[#6B7280] mt-0.5">Intelligent vs Nearest strategy</div>
             </div>
-          </section>
+            <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 shadow-xs">
+              <div className="text-[11px] font-semibold text-[#6B7280] uppercase">Hospital suitability delta</div>
+              <div className="text-2xl font-bold font-mono text-[#1B6EC2] mt-1">
+                {suitGain >= 0 ? `+${suitGain}%` : `${suitGain}%`}
+              </div>
+              <div className="text-[11px] text-[#6B7280] mt-0.5">Capability + bed match improvement</div>
+            </div>
+            <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 shadow-xs">
+              <div className="text-[11px] font-semibold text-[#6B7280] uppercase">Dispatch time reduction</div>
+              <div className="text-2xl font-bold font-mono text-[#17191D] mt-1">
+                -{activeResult.nearestStrategy.dispatchSec - activeResult.intelligentStrategy.dispatchSec}s
+              </div>
+              <div className="text-[11px] text-[#6B7280] mt-0.5">Automated joint scoring vs manual</div>
+            </div>
+          </div>
 
-          <section className="lg:col-span-6 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-3 shadow-xs">
-            <h2 className="text-sm font-bold text-[#17191D]">Simulation event timeline</h2>
-            <div className="divide-y divide-[#E5E7EB] max-h-72 overflow-y-auto text-xs">
-              {activeResult.events.map((ev, i) => (
-                <div key={i} className="py-2 flex items-start gap-3">
-                  <span className="font-mono font-semibold text-[#6B7280] tabular-nums shrink-0 w-12">T+{ev.simSec}s</span>
-                  <div className="space-y-0.5">
-                    <span
-                      className={`font-semibold ${
-                        ev.strategy === 'Intelligent'
-                          ? 'text-[#1B6EC2]'
-                          : ev.strategy === 'Nearest'
-                            ? 'text-[#B86E00]'
-                            : 'text-[#17191D]'
-                      }`}
-                    >
-                      {ev.strategy}
-                    </span>
-                    <p className="text-[#4B5563]">{ev.label}</p>
+          <div className="grid lg:grid-cols-12 gap-5">
+            <section className="lg:col-span-6 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#17191D]">Strategy comparison (simulated)</h2>
+                <span className="text-[11px] text-[#6B7280]">{activeResult.scenarioName}</span>
+              </div>
+              <div className="h-60">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={comparisonData}>
+                    <CartesianGrid stroke="#E5E7EB" strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="metric" stroke="#6B7280" fontSize={11} tickLine={false} axisLine={false} />
+                    <YAxis stroke="#6B7280" fontSize={11} tickLine={false} axisLine={false} width={30} />
+                    <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                    <Bar dataKey="Nearest" fill="#F0A52B" radius={[3, 3, 0, 0]} name="Nearest Ambulance" />
+                    <Bar dataKey="Intelligent" fill="#238BFF" radius={[3, 3, 0, 0]} name="Intelligent Optimization" />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="grid grid-cols-2 gap-4 pt-3 border-t border-[#E5E7EB] text-xs">
+                <div className="space-y-1">
+                  <div className="text-[#B86E00] font-bold">
+                    Nearest Ambulance · {activeResult.nearestStrategy.completionStatus ?? 'Complete'}
+                  </div>
+                  <div className="font-mono text-[#17191D] tabular-nums">
+                    Dispatch {activeResult.nearestStrategy.dispatchSec}s · Suit. {activeResult.nearestStrategy.suitabilityPct}%
+                  </div>
+                  <div className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                    Util {activeResult.nearestStrategy.resourceUtilizationPct ?? 0}% · Unserved {activeResult.nearestStrategy.unservedIncidents ?? 0}
                   </div>
                 </div>
-              ))}
-            </div>
-          </section>
+                <div className="space-y-1">
+                  <div className="text-[#1B6EC2] font-bold">
+                    Intelligent Optimization · {activeResult.intelligentStrategy.completionStatus ?? 'Complete'}
+                  </div>
+                  <div className="font-mono text-[#17191D] tabular-nums">
+                    Dispatch {activeResult.intelligentStrategy.dispatchSec}s · Suit. {activeResult.intelligentStrategy.suitabilityPct}%
+                  </div>
+                  <div className="font-mono text-[11px] text-[#6B7280] tabular-nums">
+                    Util {activeResult.intelligentStrategy.resourceUtilizationPct ?? 0}% · Unserved {activeResult.intelligentStrategy.unservedIncidents ?? 0}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="lg:col-span-6 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-3 shadow-xs">
+              <h2 className="text-sm font-bold text-[#17191D]">Simulation event timeline</h2>
+              <div className="divide-y divide-[#E5E7EB] max-h-72 overflow-y-auto text-xs">
+                {activeResult.events.map((ev, i) => (
+                  <div key={i} className="py-2 flex items-start gap-3">
+                    <span className="font-mono font-semibold text-[#6B7280] tabular-nums shrink-0 w-12">T+{ev.simSec}s</span>
+                    <div className="space-y-0.5">
+                      <span
+                        className={`font-semibold ${
+                          ev.strategy === 'Intelligent'
+                            ? 'text-[#1B6EC2]'
+                            : ev.strategy === 'Nearest'
+                              ? 'text-[#B86E00]'
+                              : 'text-[#17191D]'
+                        }`}
+                      >
+                        {ev.strategy}
+                      </span>
+                      <p className="text-[#4B5563]">{ev.label}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
         </div>
       )}
     </div>

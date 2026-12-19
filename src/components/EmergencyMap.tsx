@@ -246,7 +246,7 @@ export function EmergencyMap({
   }, [ambulances, hazards, hospitals, hotspots, incidents, responders, routes, selectedIncidentId]);
 
   return (
-    <div className={`relative w-full ${heightClass} rounded-lg overflow-hidden border border-[#E5E7EB] bg-[#ECEEF2]`}>
+    <div className={`relative isolate z-0 w-full ${heightClass} rounded-lg overflow-hidden border border-[#E5E7EB] bg-[#ECEEF2]`}>
       <div ref={containerRef} className="w-full h-full" />
       <div className="pointer-events-none absolute bottom-3 left-3 z-[400] flex flex-wrap items-center gap-3 rounded-md bg-white/95 border border-[#E5E7EB] px-3 py-1.5 text-[11px] font-medium text-[#4B5563] shadow-sm">
         <span className="inline-flex items-center gap-1.5">

@@ -12,8 +12,10 @@ import {
 } from '../lib/firebase.ts';
 import {
   assessIncidentPriority,
-  buildLocalRoutes,
+  computeHazardAwareLocalRoutes,
   evaluateSensorReading,
+  optimizeDispatchCombinations,
+  rankHospitals,
   runDigitalTwinComparison,
 } from '../lib/engines.ts';
 import { createSeedSnapshot } from '../lib/seedData.ts';
@@ -22,18 +24,21 @@ import type {
   AmbulanceStatus,
   AppUser,
   AuditLogEntry,
+  DeviceCalibration,
   DigitalTwinScenarioResult,
   EcosystemSnapshot,
   FirstResponder,
   HazardZone,
   Hospital,
   HospitalAcceptanceStatus,
+  HospitalMatchCandidate,
   Incident,
   IncidentPriority,
   IncidentStatus,
   MqttStatus,
   NotificationItem,
   OfflineQueueEvent,
+  RoadClosure,
   RouteOption,
   SensorDevice,
   SensorTelemetry,
@@ -136,17 +141,32 @@ interface EcosystemContextValue {
   updateServerUserRole: (uid: string, role: UserRole) => Promise<void>;
   createIncident: (payload: Record<string, unknown>) => Promise<Incident | null>;
   verifyIncident: (incidentId: string, action: 'confirm' | 'cancel', priority?: IncidentPriority) => Promise<void>;
-  updateIncidentStatus: (incidentId: string, status: IncidentStatus, note?: string, priority?: IncidentPriority) => Promise<void>;
-  sendTelemetry: (payload: Record<string, unknown>) => Promise<{ triggerCandidate: boolean; reason: string; telemetry: SensorTelemetry } | null>;
+  updateIncidentStatus: (
+    incidentId: string,
+    status: IncidentStatus,
+    note?: string,
+    priority?: IncidentPriority,
+    priorityReason?: string,
+  ) => Promise<void>;
+  sendTelemetry: (payload: Record<string, unknown>) => Promise<{ triggerCandidate: boolean; reason: string; telemetry: SensorTelemetry; ackId?: string; duplicateDropped?: boolean } | null>;
+  sendDeviceHeartbeat: (deviceId: string, payload?: { batteryPct?: number; gsmSignalPct?: number; gpsFix?: boolean }) => Promise<{ ok: boolean; ackId: string; status: string } | null>;
+  calibrateDevice: (deviceId: string, offsets: Partial<DeviceCalibration>) => Promise<boolean>;
+  reportAmbulanceBreakdown: (incidentId: string, reason?: string) => Promise<boolean>;
+  acceptDispatch: (incidentId: string) => Promise<boolean>;
   registerDevice: (payload: Record<string, unknown>) => Promise<void>;
   updateAmbulanceStatus: (ambulanceId: string, status: AmbulanceStatus) => Promise<void>;
   confirmDispatch: (incidentId: string, ambulanceId: string, hospitalId: string, isOverride?: boolean) => Promise<boolean>;
-  submitHospitalResponse: (hospitalId: string, incidentId: string, status: HospitalAcceptanceStatus, note: string) => Promise<void>;
+  submitHospitalResponse: (hospitalId: string, incidentId: string, status: HospitalAcceptanceStatus, note: string) => Promise<HospitalMatchCandidate[]>;
+  notifyHospitalArrival: (hospitalId: string, incidentId: string, etaMinutes?: number) => Promise<void>;
   updateHospitalResources: (hospitalId: string, payload: Record<string, unknown>) => Promise<void>;
   registerResponder: (payload: Record<string, unknown>) => Promise<void>;
   toggleResponderAvailability: (responderId: string, available: boolean) => Promise<void>;
   respondAsFirstResponder: (responderId: string, status: FirstResponder['responseStatus'], incidentId?: string) => Promise<void>;
   broadcastHazard: (incidentId: string, radiusMeters: number, ledMessage: string) => Promise<void>;
+  addRoadClosure: (payload: { label: string; lat: number; lng: number; radiusMeters?: number; reason?: string }) => Promise<void>;
+  removeRoadClosure: (closureId: string) => Promise<void>;
+  selectIncidentRoute: (incidentId: string, route: RouteOption, leg: 'scene' | 'hospital') => Promise<void>;
+  retryNotifications: () => Promise<void>;
   runSimulation: (payload: Record<string, unknown>) => Promise<DigitalTwinScenarioResult | null>;
   updateSettings: (partial: Partial<SystemSettings>) => Promise<void>;
   markAllNotificationsRead: () => void;
@@ -155,7 +175,8 @@ interface EcosystemContextValue {
     from: [number, number],
     to: [number, number],
     corridorName: string,
-  ) => Promise<{ fastest: RouteOption; alternative: RouteOption }>;
+    avoidHazards?: boolean,
+  ) => Promise<{ fastest: RouteOption; alternative: RouteOption; alternatives?: RouteOption[]; trafficProvider?: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE' }>;
   selectedIncidentId: string | null;
   setSelectedIncidentId: (id: string | null) => void;
 }
@@ -455,13 +476,30 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
               ...prev,
               hazards: [haz, ...prev.hazards.filter((h) => h.incidentId !== haz.incidentId)],
             }));
+          } else if (msg.type === 'closure:upsert') {
+            const cls = msg.payload as RoadClosure;
+            setSnapshot((prev) => ({
+              ...prev,
+              roadClosures: [cls, ...(prev.roadClosures ?? []).filter((c) => c.id !== cls.id)],
+            }));
+          } else if (msg.type === 'closure:delete') {
+            const id = (msg.payload as { id: string }).id;
+            setSnapshot((prev) => ({
+              ...prev,
+              roadClosures: (prev.roadClosures ?? []).filter((c) => c.id !== id),
+            }));
+          } else if (msg.type === 'notifications:read-all') {
+            setSnapshot((prev) => ({
+              ...prev,
+              notifications: prev.notifications.map((n) => ({ ...n, read: true })),
+            }));
           } else if (msg.type === 'notification:push') {
             const n = msg.payload as NotificationItem;
             setSnapshot((prev) => ({
               ...prev,
               notifications: prev.notifications.some((x) => x.id === n.id)
                 ? prev.notifications
-                : [n, ...prev.notifications].slice(0, 60),
+                : [n, ...prev.notifications].slice(0, 80),
             }));
           } else if (msg.type === 'audit:append') {
             const aud = msg.payload as AuditLogEntry;
@@ -826,11 +864,17 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateIncidentStatus = useCallback(
-    async (incidentId: string, status: IncidentStatus, note?: string, priority?: IncidentPriority) => {
+    async (
+      incidentId: string,
+      status: IncidentStatus,
+      note?: string,
+      priority?: IncidentPriority,
+      priorityReason?: string,
+    ) => {
       if (isAuthenticatedServer) {
         const res = await authFetch(`/api/incidents/${incidentId}/status`, {
           method: 'PATCH',
-          body: JSON.stringify({ status, note, priority }),
+          body: JSON.stringify({ status, note, priority, priorityReason }),
         });
         if (!res.ok) {
           const d = await res.json().catch(() => ({ error: 'Forbidden' }));
@@ -839,16 +883,49 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
         }
         const inc = (await res.json()) as Incident;
         void mirrorIncidentToFirestore(inc);
-        showToast(`${inc.id} updated to ${status}.`, 'success');
+        showToast(
+          priority ? `${inc.id} priority updated to ${priority}.` : `${inc.id} updated to ${status}.`,
+          'success',
+        );
         return;
       }
+      const nowIso = new Date().toISOString();
       setSnapshot((prev) => ({
         ...prev,
-        incidents: prev.incidents.map((i) => (i.id === incidentId ? { ...i, status, priority: priority ?? i.priority } : i)),
+        incidents: prev.incidents.map((i) => {
+          if (i.id !== incidentId) return i;
+          const nextTimeline = [...i.timeline];
+          if (priority && priority !== i.priority) {
+            nextTimeline.push({
+              id: `tl-${Date.now().toString(36)}-pov`,
+              timestamp: nowIso,
+              actor: user?.displayName || 'Coordinator (Demo)',
+              stage: 'Priority Override',
+              detail: `Priority changed ${i.priority} → ${priority}. Reason: ${priorityReason || note || 'Manual override'}`,
+            });
+          }
+          return {
+            ...i,
+            status,
+            priority: priority ?? i.priority,
+            updatedAt: nowIso,
+            assessment: priority
+              ? {
+                  ...i.assessment,
+                  overriddenBy: user?.displayName || 'Coordinator (Demo)',
+                  overrideReason: priorityReason || note || 'Manual override',
+                }
+              : i.assessment,
+            timeline: nextTimeline,
+          };
+        }),
       }));
-      showToast(`${incidentId} set to ${status} (sandbox).`, 'info');
+      showToast(
+        priority ? `${incidentId} priority set to ${priority} (sandbox).` : `${incidentId} set to ${status} (sandbox).`,
+        'info',
+      );
     },
-    [authFetch, isAuthenticatedServer, mirrorIncidentToFirestore, showToast],
+    [authFetch, isAuthenticatedServer, mirrorIncidentToFirestore, showToast, user?.displayName],
   );
 
   const sendTelemetry = useCallback(
@@ -956,8 +1033,8 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
       const amb = snapshot.ambulances.find((a) => a.id === ambulanceId);
       const hosp = snapshot.hospitals.find((h) => h.id === hospitalId);
       if (!inc || !amb || !hosp || amb.status !== 'Available') return false;
-      const r1 = buildLocalRoutes([amb.lat, amb.lng], [inc.lat, inc.lng], snapshot.settings.trafficMultiplier, inc.corridor);
-      const r2 = buildLocalRoutes([inc.lat, inc.lng], [hosp.lat, hosp.lng], snapshot.settings.trafficMultiplier, inc.corridor);
+      const r1 = computeHazardAwareLocalRoutes([amb.lat, amb.lng], [inc.lat, inc.lng], snapshot.settings.trafficMultiplier, inc.corridor, snapshot.hazards, snapshot.roadClosures ?? []);
+      const r2 = computeHazardAwareLocalRoutes([inc.lat, inc.lng], [hosp.lat, hosp.lng], snapshot.settings.trafficMultiplier, inc.corridor, snapshot.hazards, snapshot.roadClosures ?? []);
       setSnapshot((prev) => ({
         ...prev,
         ambulances: prev.ambulances.map((a) => (a.id === amb.id ? { ...a, status: 'En Route', currentIncidentId: inc.id, destinationHospitalId: hosp.id, activeRoute: r1.fastest.coordinates, routeProgress: 0.1 } : a)),
@@ -966,11 +1043,11 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
       showToast(`Dispatched ${amb.callsign} → ${hosp.shortName} (sandbox).`, 'success');
       return true;
     },
-    [authFetch, isAuthenticatedServer, mirrorIncidentToFirestore, showToast, snapshot.ambulances, snapshot.hospitals, snapshot.incidents, snapshot.settings.trafficMultiplier],
+    [authFetch, isAuthenticatedServer, mirrorIncidentToFirestore, showToast, snapshot.ambulances, snapshot.hazards, snapshot.hospitals, snapshot.incidents, snapshot.roadClosures, snapshot.settings.trafficMultiplier],
   );
 
   const submitHospitalResponse = useCallback(
-    async (hospitalId: string, incidentId: string, status: HospitalAcceptanceStatus, note: string) => {
+    async (hospitalId: string, incidentId: string, status: HospitalAcceptanceStatus, note: string): Promise<HospitalMatchCandidate[]> => {
       if (isAuthenticatedServer) {
         const res = await authFetch(`/api/hospitals/${hospitalId}/response`, {
           method: 'POST',
@@ -979,22 +1056,95 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
         if (!res.ok) {
           const d = await res.json().catch(() => ({ error: 'Forbidden' }));
           showToast(d.error || 'Hospital response denied.', 'critical');
+          return [];
+        }
+        const data = (await res.json()) as { recommendedAlternatives?: HospitalMatchCandidate[] };
+        showToast(
+          status === 'Rejected' && data.recommendedAlternatives?.length
+            ? `Hospital rejected — ${data.recommendedAlternatives.length} alternate hospitals ranked.`
+            : `Hospital response saved: ${status}.`,
+          status === 'Accepted' ? 'success' : status === 'Rejected' ? 'critical' : 'warning',
+        );
+        return data.recommendedAlternatives ?? [];
+      }
+
+      let alts: HospitalMatchCandidate[] = [];
+      setSnapshot((prev) => {
+        const incidents = prev.incidents.map((i) => {
+          if (i.id !== incidentId) return i;
+          const rejectedHospitalIds =
+            status === 'Rejected'
+              ? Array.from(new Set([...(i.rejectedHospitalIds ?? []), hospitalId]))
+              : i.rejectedHospitalIds;
+          if (status === 'Rejected') {
+            alts = rankHospitals(i, prev.hospitals, prev.settings.trafficMultiplier, rejectedHospitalIds).filter(
+              (h) => h.eligible !== false,
+            );
+          }
+          return {
+            ...i,
+            rejectedHospitalIds,
+            hospitalResponse: {
+              incidentId,
+              hospitalId,
+              status,
+              note,
+              respondedAt: new Date().toISOString(),
+              respondedBy: 'Sandbox',
+            },
+          };
+        });
+        return { ...prev, incidents };
+      });
+      showToast(
+        status === 'Rejected' ? `Rejected — ${alts.length} alternatives computed (sandbox).` : `Hospital response: ${status} (sandbox).`,
+        status === 'Rejected' ? 'warning' : 'info',
+      );
+      return alts;
+    },
+    [authFetch, isAuthenticatedServer, showToast],
+  );
+
+  const notifyHospitalArrival = useCallback(
+    async (hospitalId: string, incidentId: string, etaMinutes?: number) => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch(`/api/hospitals/${hospitalId}/notify-arrival`, {
+          method: 'POST',
+          body: JSON.stringify({ incidentId, etaMinutes }),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Forbidden' }));
+          showToast(d.error || 'Could not send arrival notification.', 'critical');
           return;
         }
-        showToast(`Hospital response saved: ${status}.`, status === 'Accepted' ? 'success' : 'warning');
+        showToast('Hospital arrival alert dispatched.', 'warning');
         return;
       }
+      const nowIso = new Date().toISOString();
       setSnapshot((prev) => ({
         ...prev,
         incidents: prev.incidents.map((i) =>
           i.id === incidentId
-            ? { ...i, hospitalResponse: { incidentId, hospitalId, status, note, respondedAt: new Date().toISOString(), respondedBy: 'Sandbox' } }
+            ? {
+                ...i,
+                hospitalArrivalNotifiedAt: nowIso,
+                timeline: [
+                  ...i.timeline,
+                  {
+                    id: `tl-${Date.now().toString(36)}-han`,
+                    timestamp: nowIso,
+                    actor: user?.displayName || 'Sandbox Operator',
+                    stage: 'Hospital Arrival Alert',
+                    detail: `Arrival notification sent (${etaMinutes ? `ETA ${etaMinutes}m` : 'imminent'}).`,
+                  },
+                ],
+              }
             : i,
         ),
       }));
-      showToast(`Hospital response: ${status} (sandbox).`, 'info');
+      showToast('Hospital arrival alert logged (sandbox).', 'warning');
     },
-    [authFetch, isAuthenticatedServer, showToast],
+    [authFetch, isAuthenticatedServer, showToast, user?.displayName],
   );
 
   const updateHospitalResources = useCallback(
@@ -1014,7 +1164,17 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
       }
       setSnapshot((prev) => ({
         ...prev,
-        hospitals: prev.hospitals.map((h) => (h.id === hospitalId ? { ...h, ...payload, resourcesVerified: true, lastVerifiedAt: new Date().toISOString() } : h)),
+        hospitals: prev.hospitals.map((h) =>
+          h.id === hospitalId
+            ? {
+                ...h,
+                ...payload,
+                resourcesVerified: true,
+                dataOrigin: 'VERIFIED_STAFF',
+                lastVerifiedAt: new Date().toISOString(),
+              }
+            : h,
+        ),
       }));
       showToast('Hospital capacity updated (sandbox).', 'success');
     },
@@ -1183,31 +1343,318 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
       from: [number, number],
       to: [number, number],
       corridorName: string,
-    ): Promise<{ fastest: RouteOption; alternative: RouteOption }> => {
+      avoidHazards = true,
+    ): Promise<{ fastest: RouteOption; alternative: RouteOption; alternatives?: RouteOption[]; trafficProvider?: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE' }> => {
       if (isAuthenticatedServer && snapshot.settings.connectivityOnline) {
         try {
           const res = await authFetch('/api/routes/optimize', {
             method: 'POST',
-            body: JSON.stringify({ from, to, corridorName }),
+            body: JSON.stringify({ from, to, corridorName, avoidHazards }),
           });
           if (res.ok) {
-            const data = (await res.json()) as Partial<{ fastest: RouteOption; alternative: RouteOption }>;
+            const data = (await res.json()) as Partial<{
+              fastest: RouteOption;
+              alternative: RouteOption;
+              alternatives: RouteOption[];
+              trafficProvider: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE';
+            }>;
             if (
               data?.fastest &&
               typeof data.fastest.distanceKm === 'number' &&
               data?.alternative &&
               typeof data.alternative.distanceKm === 'number'
             ) {
-              return { fastest: data.fastest, alternative: data.alternative };
+              return {
+                fastest: data.fastest,
+                alternative: data.alternative,
+                alternatives: data.alternatives ?? [data.fastest, data.alternative],
+                trafficProvider: data.trafficProvider ?? 'SIMULATED',
+              };
             }
           }
         } catch {
           // Fall back gracefully to local corridor geometry when unreachable
         }
       }
-      return buildLocalRoutes(from, to, snapshot.settings.trafficMultiplier, corridorName);
+      const local = computeHazardAwareLocalRoutes(
+        from,
+        to,
+        snapshot.settings.trafficMultiplier,
+        corridorName,
+        avoidHazards ? snapshot.hazards : [],
+        avoidHazards ? (snapshot.roadClosures ?? []) : [],
+      );
+      return { ...local, trafficProvider: 'SIMULATED' };
     },
-    [authFetch, isAuthenticatedServer, snapshot.settings.connectivityOnline, snapshot.settings.trafficMultiplier],
+    [authFetch, isAuthenticatedServer, snapshot.hazards, snapshot.roadClosures, snapshot.settings.connectivityOnline, snapshot.settings.trafficMultiplier],
+  );
+
+  const calibrateDevice = useCallback(
+    async (deviceId: string, offsets: Partial<DeviceCalibration>): Promise<boolean> => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch(`/api/sensors/devices/${deviceId}/calibrate`, {
+          method: 'POST',
+          body: JSON.stringify(offsets),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Forbidden' }));
+          showToast(d.error || 'Calibration denied.', 'critical');
+          return false;
+        }
+        showToast(`IMU calibration offsets saved for ${deviceId}.`, 'success');
+        return true;
+      }
+      const calibration: DeviceCalibration = {
+        accelOffsetX: offsets.accelOffsetX ?? 0,
+        accelOffsetY: offsets.accelOffsetY ?? 0,
+        accelOffsetZ: offsets.accelOffsetZ ?? 0,
+        gyroOffsetX: offsets.gyroOffsetX ?? 0,
+        gyroOffsetY: offsets.gyroOffsetY ?? 0,
+        gyroOffsetZ: offsets.gyroOffsetZ ?? 0,
+        calibratedAt: new Date().toISOString(),
+        calibratedBy: user?.displayName || 'Sandbox Operator',
+      };
+      setSnapshot((prev) => ({
+        ...prev,
+        devices: prev.devices.map((d) => (d.id === deviceId ? { ...d, calibration } : d)),
+      }));
+      showToast(`IMU calibration saved for ${deviceId} (sandbox).`, 'success');
+      return true;
+    },
+    [authFetch, isAuthenticatedServer, showToast, user?.displayName],
+  );
+
+  const acceptDispatch = useCallback(
+    async (incidentId: string): Promise<boolean> => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch('/api/dispatch/accept', {
+          method: 'POST',
+          body: JSON.stringify({ incidentId }),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Forbidden' }));
+          showToast(d.error || 'Cannot accept assignment.', 'critical');
+          return false;
+        }
+        showToast(`Mission assignment accepted for ${incidentId}.`, 'success');
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      setSnapshot((prev) => ({
+        ...prev,
+        incidents: prev.incidents.map((i) =>
+          i.id === incidentId
+            ? {
+                ...i,
+                missionAcceptedAt: nowIso,
+                missionAcceptedBy: user?.displayName || 'Sandbox Crew',
+                timeline: [
+                  ...i.timeline,
+                  {
+                    id: `tl-${Date.now().toString(36)}-acc`,
+                    timestamp: nowIso,
+                    actor: user?.displayName || 'Sandbox Crew',
+                    stage: 'Ambulance Accepted',
+                    detail: 'Crew confirmed mission acceptance.',
+                  },
+                ],
+              }
+            : i,
+        ),
+      }));
+      showToast(`Mission accepted for ${incidentId} (sandbox).`, 'success');
+      return true;
+    },
+    [authFetch, isAuthenticatedServer, showToast, user?.displayName],
+  );
+
+  const addRoadClosure = useCallback(
+    async (payload: { label: string; lat: number; lng: number; radiusMeters?: number; reason?: string }) => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch('/api/routes/closures', { method: 'POST', body: JSON.stringify(payload) });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Forbidden' }));
+          showToast(d.error || 'Could not add road closure.', 'critical');
+          return;
+        }
+        showToast(`Road closure added: ${payload.label}.`, 'warning');
+        return;
+      }
+      const cls: RoadClosure = {
+        id: `cls-${Date.now().toString(36)}`,
+        label: payload.label,
+        lat: payload.lat,
+        lng: payload.lng,
+        radiusMeters: payload.radiusMeters ?? 350,
+        reason: payload.reason ?? 'Temporary obstruction',
+        active: true,
+        createdAt: new Date().toISOString(),
+        createdBy: user?.displayName || 'Sandbox Operator',
+      };
+      setSnapshot((prev) => ({ ...prev, roadClosures: [cls, ...(prev.roadClosures ?? [])] }));
+      showToast(`Road closure added: ${cls.label} (sandbox).`, 'warning');
+    },
+    [authFetch, isAuthenticatedServer, showToast, user?.displayName],
+  );
+
+  const removeRoadClosure = useCallback(
+    async (closureId: string) => {
+      if (isAuthenticatedServer) {
+        await authFetch(`/api/routes/closures/${closureId}`, { method: 'DELETE' });
+        showToast('Road closure cleared.', 'info');
+        return;
+      }
+      setSnapshot((prev) => ({
+        ...prev,
+        roadClosures: (prev.roadClosures ?? []).filter((c) => c.id !== closureId),
+      }));
+      showToast('Road closure cleared (sandbox).', 'info');
+    },
+    [authFetch, isAuthenticatedServer, showToast],
+  );
+
+  const selectIncidentRoute = useCallback(
+    async (incidentId: string, route: RouteOption, leg: 'scene' | 'hospital') => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch('/api/routes/select', {
+          method: 'POST',
+          body: JSON.stringify({ incidentId, route, leg }),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Forbidden' }));
+          showToast(d.error || 'Route selection denied.', 'critical');
+          return;
+        }
+        showToast(`Applied ${route.label} to ${incidentId}.`, 'success');
+        return;
+      }
+      setSnapshot((prev) => ({
+        ...prev,
+        incidents: prev.incidents.map((i) =>
+          i.id === incidentId
+            ? leg === 'hospital'
+              ? { ...i, hospitalRoute: route }
+              : { ...i, activeRoute: route, selectedRouteId: route.id }
+            : i,
+        ),
+      }));
+      showToast(`Applied ${route.label} to ${incidentId} (sandbox).`, 'success');
+    },
+    [authFetch, isAuthenticatedServer, showToast],
+  );
+
+  const retryNotifications = useCallback(async () => {
+    if (isAuthenticatedServer) {
+      const res = await authFetch('/api/notifications/retry', { method: 'POST' });
+      if (res.ok) {
+        const d = (await res.json()) as { retried: number; delivered: number; unavailable: number };
+        showToast(`Retried ${d.retried}: ${d.delivered} delivered, ${d.unavailable} provider unavailable.`, 'info');
+      }
+      return;
+    }
+    showToast('Notification retry requires live backend providers.', 'info');
+  }, [authFetch, isAuthenticatedServer, showToast]);
+
+  const sendDeviceHeartbeat = useCallback(
+    async (
+      deviceId: string,
+      payload: { batteryPct?: number; gsmSignalPct?: number; gpsFix?: boolean } = {},
+    ) => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch('/api/sensors/heartbeat', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId, ...payload }),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { ok: boolean; ackId: string; status: string };
+        showToast(`Heartbeat acknowledged (${data.ackId}) for ${deviceId}.`, 'success');
+        return data;
+      }
+      const nowIso = new Date().toISOString();
+      const ackId = `hb-sbx-${Date.now().toString(36)}`;
+      setSnapshot((prev) => ({
+        ...prev,
+        devices: prev.devices.map((d) =>
+          d.id === deviceId
+            ? {
+                ...d,
+                lastSeenAt: nowIso,
+                status: d.status === 'Offline' ? 'Online' : d.status,
+                batteryPct: payload.batteryPct ?? d.batteryPct,
+                gsmSignalPct: payload.gsmSignalPct ?? d.gsmSignalPct,
+                gpsFix: payload.gpsFix ?? d.gpsFix,
+                heartbeatCount: (d.heartbeatCount ?? 0) + 1,
+              }
+            : d,
+        ),
+      }));
+      showToast(`Simulated heartbeat recorded (${ackId}) for ${deviceId}.`, 'info');
+      return { ok: true, ackId, status: 'Online' };
+    },
+    [authFetch, isAuthenticatedServer, showToast],
+  );
+
+  const reportAmbulanceBreakdown = useCallback(
+    async (incidentId: string, reason = 'Mechanical failure reported en route.'): Promise<boolean> => {
+      if (isAuthenticatedServer) {
+        const res = await authFetch('/api/dispatch/breakdown', {
+          method: 'POST',
+          body: JSON.stringify({ incidentId, reason }),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({ error: 'Breakdown action denied' }));
+          showToast(d.error || 'Breakdown action denied.', 'critical');
+          return false;
+        }
+        const data = (await res.json()) as { failedAmbulance: Ambulance; recommendedAlternatives: { ambulanceCallsign: string }[] };
+        const alt = data.recommendedAlternatives?.[0]?.ambulanceCallsign;
+        showToast(
+          `${data.failedAmbulance.callsign} marked Unavailable.${alt ? ` Best alternate: ${alt}.` : ''}`,
+          'warning',
+        );
+        return true;
+      }
+      const inc = snapshot.incidents.find((i) => i.id === incidentId);
+      const failedAmb = snapshot.ambulances.find((a) => a.id === inc?.assignedAmbulanceId);
+      if (!inc || !failedAmb) return false;
+      const nowIso = new Date().toISOString();
+      const updatedAmbulances = snapshot.ambulances.map((a) =>
+        a.id === failedAmb.id
+          ? { ...a, status: 'Unavailable' as const, currentIncidentId: undefined, activeRoute: undefined, speedKmh: 0, lastUpdatedAt: nowIso }
+          : a,
+      );
+      const bestAlt = optimizeDispatchCombinations(inc, updatedAmbulances, snapshot.hospitals, snapshot.settings)[0];
+      setSnapshot((prev) => ({
+        ...prev,
+        ambulances: updatedAmbulances,
+        incidents: prev.incidents.map((i) =>
+          i.id === incidentId
+            ? {
+                ...i,
+                assignedAmbulanceId: undefined,
+                status: 'Confirmed',
+                updatedAt: nowIso,
+                timeline: [
+                  ...i.timeline,
+                  {
+                    id: `tl-${Date.now().toString(36)}-brk`,
+                    timestamp: nowIso,
+                    actor: user?.displayName || 'Coordinator (Demo)',
+                    stage: 'Ambulance Breakdown',
+                    detail: `${failedAmb.callsign} unavailable (${reason}). Re-queued for alternate dispatch.`,
+                  },
+                ],
+              }
+            : i,
+        ),
+      }));
+      showToast(
+        `${failedAmb.callsign} marked Unavailable (sandbox).${bestAlt ? ` Recommended: ${bestAlt.ambulanceCallsign}.` : ''}`,
+        'warning',
+      );
+      return true;
+    },
+    [authFetch, isAuthenticatedServer, showToast, snapshot.ambulances, snapshot.hospitals, snapshot.incidents, snapshot.settings, user?.displayName],
   );
 
   return (
@@ -1241,15 +1688,24 @@ export function EcosystemProvider({ children }: { children: React.ReactNode }) {
         verifyIncident,
         updateIncidentStatus,
         sendTelemetry,
+        sendDeviceHeartbeat,
+        calibrateDevice,
+        reportAmbulanceBreakdown,
+        acceptDispatch,
         registerDevice,
         updateAmbulanceStatus,
         confirmDispatch,
         submitHospitalResponse,
+        notifyHospitalArrival,
         updateHospitalResources,
         registerResponder,
         toggleResponderAvailability,
         respondAsFirstResponder,
         broadcastHazard,
+        addRoadClosure,
+        removeRoadClosure,
+        selectIncidentRoute,
+        retryNotifications,
         runSimulation,
         updateSettings,
         markAllNotificationsRead,

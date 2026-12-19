@@ -1,24 +1,34 @@
 import { useState } from 'react';
-import { formatRelativeMin } from '../components/StatusText.tsx';
+import { DataSourceTag, formatRelativeMin } from '../components/StatusText.tsx';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
-import type { HospitalAcceptanceStatus } from '../types/ecosystem.ts';
+import type { HospitalAcceptanceStatus, HospitalMatchCandidate } from '../types/ecosystem.ts';
 
 export function HospitalsPage() {
-  const { snapshot, updateHospitalResources, submitHospitalResponse } = useEcosystem();
+  const { snapshot, updateHospitalResources, submitHospitalResponse, notifyHospitalArrival } = useEcosystem();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [icuInput, setIcuInput] = useState(4);
   const [erInput, setErInput] = useState(3);
+  const [totalBedsInput, setTotalBedsInput] = useState(24);
   const [readinessInput, setReadinessInput] = useState<'Ready' | 'Busy' | 'Diversion'>('Ready');
   const [acceptInput, setAcceptInput] = useState<'Accepting' | 'Conditional' | 'Closed'>('Accepting');
+  const [rejectedAltsByInc, setRejectedAltsByInc] = useState<Record<string, HospitalMatchCandidate[]>>({});
 
   const activeAssigned = snapshot.incidents.filter(
     (i) => i.assignedHospitalId && !['Resolved', 'False Alarm'].includes(i.status),
   );
 
-  const openVerify = (id: string, icu: number | null, er: number | null, ready: 'Ready' | 'Busy' | 'Diversion', acc: 'Accepting' | 'Conditional' | 'Closed') => {
+  const openVerify = (
+    id: string,
+    icu: number | null,
+    er: number | null,
+    totalBeds: number | null | undefined,
+    ready: 'Ready' | 'Busy' | 'Diversion',
+    acc: 'Accepting' | 'Conditional' | 'Closed',
+  ) => {
     setEditingId(id);
     setIcuInput(icu ?? 2);
     setErInput(er ?? 3);
+    setTotalBedsInput(totalBeds ?? 20);
     setReadinessInput(ready);
     setAcceptInput(acc);
   };
@@ -26,7 +36,7 @@ export function HospitalsPage() {
   return (
     <div className="space-y-6">
       <div className="text-xs text-[#4B5563]">
-        All hospital records are seeded demonstration profiles. Beds marked <span className="text-[#B86E00] font-semibold">Unverified</span> are explicitly penalized in matching scores until confirmed by hospital staff.
+        Hospital profiles distinguish <DataSourceTag label="SIMULATED" /> seeded records from staff-verified capacity (<DataSourceTag label="LIVE" />). Unverified beds receive explicit ranking penalties.
       </div>
 
       {/* Incoming pre-notifications */}
@@ -40,56 +50,83 @@ export function HospitalsPage() {
               const hosp = snapshot.hospitals.find((h) => h.id === inc.assignedHospitalId);
               if (!hosp) return null;
               const respStatus = inc.hospitalResponse?.status ?? 'Pending';
+              const alts = rejectedAltsByInc[inc.id] ?? [];
               return (
-                <div key={inc.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 text-xs">
-                  <div className="space-y-0.5 min-w-0">
-                    <div className="font-semibold text-[#17191D]">
-                      <span className="font-mono">{inc.id}</span> · {inc.priority} → {hosp.name}
+                <div key={inc.id} className="px-5 py-3.5 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold text-[#17191D]">
+                        <span className="font-mono">{inc.id}</span> · {inc.priority} → {hosp.name}
+                      </div>
+                      <div className="text-[#4B5563]">
+                        Current response:{' '}
+                        <span
+                          className={`font-semibold ${
+                            respStatus === 'Accepted'
+                              ? 'text-[#187A50]'
+                              : respStatus === 'Rejected'
+                                ? 'text-[#E52B32]'
+                                : 'text-[#B86E00]'
+                          }`}
+                        >
+                          {respStatus}
+                        </span>{' '}
+                        · {inc.hospitalResponse?.note}
+                      </div>
                     </div>
-                    <div className="text-[#4B5563]">
-                      Current response:{' '}
-                      <span
-                        className={`font-semibold ${
-                          respStatus === 'Accepted'
-                            ? 'text-[#187A50]'
-                            : respStatus === 'Rejected'
-                              ? 'text-[#E52B32]'
-                              : 'text-[#B86E00]'
-                        }`}
-                      >
-                        {respStatus}
-                      </span>{' '}
-                      · {inc.hospitalResponse?.note}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {(['Accepted', 'Update Requested', 'Rejected'] as HospitalAcceptanceStatus[]).map((action) => (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
-                        key={action}
-                        onClick={() =>
-                          void submitHospitalResponse(
-                            hosp.id,
-                            inc.id,
-                            action,
-                            action === 'Accepted'
-                              ? 'ED bay prepared for incoming unit.'
-                              : action === 'Update Requested'
-                                ? 'Requesting patient vitals and ETA confirmation.'
-                                : 'Temporary diversion — reroute to alternate hospital.',
-                          )
-                        }
-                        className={`px-2.5 py-1.5 rounded text-xs font-semibold border cursor-pointer transition-colors ${
-                          action === 'Accepted'
-                            ? 'border-[#20A36B]/50 text-[#187A50] bg-[#F0F9F4] hover:bg-[#DCFCE7]'
-                            : action === 'Rejected'
-                              ? 'border-[#E52B32]/40 text-[#E52B32] bg-[#FEF2F2] hover:bg-[#FEE2E2]'
-                              : 'border-[#D1D5DB] text-[#17191D] bg-white hover:bg-[#F4F5F7]'
-                        }`}
+                        onClick={() => void notifyHospitalArrival(hosp.id, inc.id, inc.hospitalRoute?.etaMinutes)}
+                        className="px-2.5 py-1.5 rounded text-xs font-semibold border border-[#238BFF]/40 text-[#1B6EC2] bg-[#F0F7FF] hover:bg-[#DBEAFE] cursor-pointer"
                       >
-                        {action === 'Accepted' ? 'Accept' : action === 'Rejected' ? 'Reject' : 'Request Update'}
+                        Send Arrival Alert
                       </button>
-                    ))}
+                      {(['Accepted', 'Update Requested', 'Rejected'] as HospitalAcceptanceStatus[]).map((action) => (
+                        <button
+                          key={action}
+                          onClick={async () => {
+                            const nextAlts = await submitHospitalResponse(
+                              hosp.id,
+                              inc.id,
+                              action,
+                              action === 'Accepted'
+                                ? 'ED bay prepared for incoming unit.'
+                                : action === 'Update Requested'
+                                  ? 'Requesting patient vitals and ETA confirmation.'
+                                  : 'Temporary diversion — reroute to alternate hospital.',
+                            );
+                            if (action === 'Rejected') {
+                              setRejectedAltsByInc((prev) => ({ ...prev, [inc.id]: nextAlts }));
+                            }
+                          }}
+                          className={`px-2.5 py-1.5 rounded text-xs font-semibold border cursor-pointer transition-colors ${
+                            action === 'Accepted'
+                              ? 'border-[#20A36B]/50 text-[#187A50] bg-[#F0F9F4] hover:bg-[#DCFCE7]'
+                              : action === 'Rejected'
+                                ? 'border-[#E52B32]/40 text-[#E52B32] bg-[#FEF2F2] hover:bg-[#FEE2E2]'
+                                : 'border-[#D1D5DB] text-[#17191D] bg-white hover:bg-[#F4F5F7]'
+                          }`}
+                        >
+                          {action === 'Accepted' ? 'Accept' : action === 'Rejected' ? 'Reject' : 'Request Update'}
+                        </button>
+                      ))}
+                    </div>
                   </div>
+                  {respStatus === 'Rejected' && alts.length > 0 && (
+                    <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#E52B32]/30 space-y-1.5">
+                      <div className="font-bold text-[#E52B32]">Automatic alternative hospitals ranked for {inc.id}</div>
+                      <div className="grid sm:grid-cols-3 gap-2 text-[11px]">
+                        {alts.slice(0, 3).map((alt) => (
+                          <div key={alt.hospitalId} className="p-2 rounded bg-white border border-[#E5E7EB]">
+                            <div className="font-semibold text-[#17191D] truncate">{alt.name}</div>
+                            <div className="font-mono text-[#1B6EC2] tabular-nums mt-0.5">
+                              Score {alt.score}/100 · {alt.etaMinutes}m · {alt.distanceKm} km
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -109,6 +146,7 @@ export function HospitalsPage() {
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="text-sm font-bold text-[#17191D]">{h.name}</span>
+                    <DataSourceTag label={h.dataOrigin === 'VERIFIED_STAFF' ? 'LIVE' : 'SIMULATED'} />
                     <span className="text-[#D1D5DB]">·</span>
                     <span
                       className={`font-semibold ${
@@ -130,13 +168,18 @@ export function HospitalsPage() {
                   <div className="text-xs text-[#6B7280]">
                     Capabilities: {h.capabilities.join(' · ')}
                   </div>
+                  {h.specialistsAvailable && h.specialistsAvailable.length > 0 && (
+                    <div className="text-xs text-[#1B6EC2]">
+                      Specialists on call: {h.specialistsAvailable.join(' · ')}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col items-end gap-1.5 text-xs">
                   <div className="font-mono tabular-nums font-semibold">
                     {h.resourcesVerified ? (
                       <span className="text-[#187A50]">
-                        Verified ({h.erBaysAvailable} ER / {h.icuBedsAvailable} ICU)
+                        Verified ({h.erBaysAvailable} ER / {h.icuBedsAvailable} ICU{h.totalBedsAvailable ? ` / ${h.totalBedsAvailable} Total` : ''})
                       </span>
                     ) : (
                       <span className="text-[#B86E00]">Resources unverified</span>
@@ -144,7 +187,7 @@ export function HospitalsPage() {
                   </div>
                   <div className="text-[11px] text-[#6B7280]">Updated {formatRelativeMin(h.lastVerifiedAt)}</div>
                   <button
-                    onClick={() => openVerify(h.id, h.icuBedsAvailable, h.erBaysAvailable, h.edReadiness, h.acceptanceStatus)}
+                    onClick={() => openVerify(h.id, h.icuBedsAvailable, h.erBaysAvailable, h.totalBedsAvailable, h.edReadiness, h.acceptanceStatus)}
                     className="mt-1 px-3 py-1 text-xs font-semibold bg-white border border-[#D1D5DB] text-[#17191D] hover:bg-[#F4F5F7] rounded cursor-pointer"
                   >
                     Verify / Update Capacity
@@ -177,6 +220,17 @@ export function HospitalsPage() {
                     />
                   </label>
                   <label className="space-y-1">
+                    <span className="block text-[#4B5563] font-medium">Total beds</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      value={totalBedsInput}
+                      onChange={(e) => setTotalBedsInput(Number(e.target.value))}
+                      className="w-20 h-8 px-2 bg-[#F4F5F7] border border-[#D1D5DB] rounded font-mono text-[#17191D]"
+                    />
+                  </label>
+                  <label className="space-y-1">
                     <span className="block text-[#4B5563] font-medium">ED readiness</span>
                     <select
                       value={readinessInput}
@@ -205,6 +259,7 @@ export function HospitalsPage() {
                       void updateHospitalResources(h.id, {
                         erBaysAvailable: erInput,
                         icuBedsAvailable: icuInput,
+                        totalBedsAvailable: totalBedsInput,
                         edReadiness: readinessInput,
                         acceptanceStatus: acceptInput,
                       });

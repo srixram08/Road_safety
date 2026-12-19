@@ -366,4 +366,362 @@ describe('RapidResQ X API Security, RBAC, WebSocket Auth, Persistence & E2E Flow
     assert.equal(dupAfterRestart.status, 200);
     assert.equal(dupAfterRestart.json.duplicate, true);
   });
+
+  it('supports public Citizen SOS submission, duplicate detection, non-PII tracking, and cancellation request', async () => {
+    // Reject invalid photo MIME type
+    const badPhoto = await api('POST', '/api/citizen/sos', undefined, {
+      lat: 11.0412,
+      lng: 76.9951,
+      accidentType: 'Vehicle Collision',
+      photoDataUrl: 'data:text/html;base64,PHNjcmlwdD4=',
+    });
+    assert.equal(badPhoto.status, 400);
+
+    // First valid SOS enters Pending Verification
+    const first = await api('POST', '/api/citizen/sos', undefined, {
+      lat: 11.0412,
+      lng: 76.9951,
+      locationName: 'Peelamedu Outer Ring',
+      accidentType: 'Two-Wheeler Crash',
+      description: 'Rider conscious but bleeding near median.',
+      reporterName: 'Arjun Citizen',
+      reporterPhone: '+91-98400-12345',
+      locationSource: 'GPS',
+    });
+    assert.equal(first.status, 201);
+    assert.equal(first.json.status, 'Pending Verification');
+    assert.equal(first.json.duplicateDetected, false);
+    const trackingCode: string = first.json.trackingCode;
+    assert.match(trackingCode, /^RRX-/);
+
+    // Second nearby SOS within 350 m must flag duplicate
+    const second = await api('POST', '/api/citizen/sos', undefined, {
+      lat: 11.0415,
+      lng: 76.9953,
+      locationName: 'Peelamedu Outer Ring',
+      accidentType: 'Two-Wheeler Crash',
+    });
+    assert.equal(second.status, 201);
+    assert.equal(second.json.duplicateDetected, true);
+    assert.equal(second.json.duplicateOfIncidentId, first.json.id);
+
+    // Public tracking lookup MUST omit reporter PII
+    const tracked = await api('GET', `/api/citizen/sos/${trackingCode}`);
+    assert.equal(tracked.status, 200);
+    assert.equal(tracked.json.id, first.json.id);
+    assert.equal(tracked.json.reporterPhone, undefined);
+    assert.equal(tracked.json.reporterName, undefined);
+    assert.equal(tracked.json.cancellationRequested, false);
+
+    // Public cancellation request records intent without auto-dismissing
+    const cancelRes = await api('POST', `/api/citizen/sos/${trackingCode}/cancel`, undefined, {
+      reason: 'Minor scrape, no injury.',
+    });
+    assert.equal(cancelRes.status, 200);
+    const trackedAfter = await api('GET', `/api/citizen/sos/${trackingCode}`);
+    assert.equal(trackedAfter.status, 200);
+    assert.equal(trackedAfter.json.cancellationRequested, true);
+    assert.equal(trackedAfter.json.status, 'Pending Verification');
+  });
+
+  it('exposes ESP32 contract, records heartbeats, and drops duplicate telemetry eventIds', async () => {
+    const contract = await api('GET', '/api/sensors/contract');
+    assert.equal(contract.status, 200);
+    assert.equal(contract.json.protocolVersion, '1.0');
+    assert.equal(contract.json.httpsEndpoints.heartbeat.path, '/api/sensors/heartbeat');
+
+    // Heartbeat requires device key or auth
+    const hbUnauth = await api('POST', '/api/sensors/heartbeat', undefined, { deviceId: 'ESP32-CB-01' });
+    assert.equal(hbUnauth.status, 401);
+
+    const hbOk = await api(
+      'POST',
+      '/api/sensors/heartbeat',
+      undefined,
+      { deviceId: 'ESP32-CB-01', batteryPct: 82, gsmSignalPct: 71, gpsFix: true },
+      { 'x-device-key': 'test-esp32-key-xyz' },
+    );
+    assert.equal(hbOk.status, 200);
+    assert.equal(hbOk.json.ok, true);
+    assert.equal(hbOk.json.registered, true);
+    assert.ok(hbOk.json.ackId);
+
+    // Telemetry deduplication by eventId
+    const payload = {
+      deviceId: 'ESP32-CB-01',
+      eventId: 'evt-iot-dedup-77',
+      accelX: -6.2,
+      accelY: 0.9,
+      accelZ: 1.0,
+      gyroX: 45,
+      gyroY: 32,
+      gyroZ: 18,
+      speedKmh: 64,
+      lat: 11.0235,
+      lng: 77.0012,
+    };
+    const firstTel = await api('POST', '/api/sensors/telemetry', undefined, payload, {
+      'x-device-key': 'test-esp32-key-xyz',
+    });
+    assert.equal(firstTel.status, 200);
+    assert.equal(firstTel.json.duplicateDropped, false);
+    assert.ok(firstTel.json.ackId);
+
+    const dupTel = await api('POST', '/api/sensors/telemetry', undefined, payload, {
+      'x-device-key': 'test-esp32-key-xyz',
+    });
+    assert.equal(dupTel.status, 200);
+    assert.equal(dupTel.json.duplicateDropped, true);
+    assert.equal(dupTel.json.triggerCandidate, false);
+  });
+
+  it('audits priority overrides with reason and handles ambulance breakdown reassignment under RBAC', async () => {
+    const incRes = await api('POST', '/api/incidents', 'tok-coord', {
+      title: 'Breakdown & Override Test Case',
+      locationName: 'Trichy Road Flyover',
+      corridor: 'Trichy Road',
+      lat: 10.9985,
+      lng: 76.9922,
+      vehicleCount: 2,
+    });
+    assert.equal(incRes.status, 201);
+    const incId: string = incRes.json.id;
+
+    await api('POST', `/api/incidents/${incId}/verify`, 'tok-coord', {
+      action: 'confirm',
+      priority: 'High',
+    });
+
+    // Priority override with audit reason
+    const overridden = await api('PATCH', `/api/incidents/${incId}/status`, 'tok-coord', {
+      status: 'Confirmed',
+      priority: 'Critical',
+      priorityReason: 'Caller reported unconscious occupant.',
+    });
+    assert.equal(overridden.status, 200);
+    assert.equal(overridden.json.priority, 'Critical');
+    assert.equal(overridden.json.assessment.overrideReason, 'Caller reported unconscious occupant.');
+    assert.ok(overridden.json.timeline.some((t: any) => t.stage === 'Priority Override'));
+
+    // Dispatch best pair
+    const rec = await api('POST', '/api/dispatch/recommend', 'tok-coord', { incidentId: incId });
+    const best = rec.json.jointOptions[0];
+    const disp = await api('POST', '/api/dispatch/confirm', 'tok-coord', {
+      incidentId: incId,
+      ambulanceId: best.ambulanceId,
+      hospitalId: best.hospitalId,
+    });
+    assert.equal(disp.status, 200);
+
+    // Vehicle User must be blocked from triggering breakdown reassignment
+    const denied = await api('POST', '/api/dispatch/breakdown', 'tok-veh-1', {
+      incidentId: incId,
+      reason: 'Unauthorized call',
+    });
+    assert.equal(denied.status, 403);
+
+    // Coordinator marks assigned ambulance broken down and receives alternate options
+    const brk = await api('POST', '/api/dispatch/breakdown', 'tok-coord', {
+      incidentId: incId,
+      reason: 'Tire blowout near flyover ramp',
+    });
+    assert.equal(brk.status, 200);
+    assert.equal(brk.json.failedAmbulance.status, 'Unavailable');
+    assert.equal(brk.json.incident.status, 'Confirmed');
+    assert.equal(brk.json.incident.assignedAmbulanceId, undefined);
+    assert.ok(Array.isArray(brk.json.recommendedAlternatives) && brk.json.recommendedAlternatives.length > 0);
+    assert.ok(brk.json.recommendedAlternatives.every((o: any) => o.ambulanceId !== best.ambulanceId));
+  });
+
+  it('serves ESP32 hardware guide, validates GPS, enforces calibration RBAC, and triggers disconnect watchdog', async () => {
+    const guide = await api('GET', '/api/sensors/hardware-guide');
+    assert.equal(guide.status, 200);
+    assert.ok(Array.isArray(guide.json.wiring) && guide.json.wiring.length >= 4);
+    assert.ok(guide.json.firmwareConfig?.OFFLINE_QUEUE_STORAGE);
+    assert.ok(Array.isArray(guide.json.calibrationSteps) && guide.json.calibrationSteps.length >= 2);
+
+    // Reject (0,0) null-island GPS fix
+    const badGps = await api(
+      'POST',
+      '/api/sensors/telemetry',
+      undefined,
+      { deviceId: 'ESP32-CB-01', lat: 0, lng: 0, accelX: 0, accelY: 0, accelZ: 1 },
+      { 'x-device-key': 'test-esp32-key-xyz' },
+    );
+    assert.equal(badGps.status, 400);
+
+    // Accept valid GPS and verify timestampStatus field
+    const okGps = await api(
+      'POST',
+      '/api/sensors/telemetry',
+      undefined,
+      {
+        deviceId: 'ESP32-CB-01',
+        lat: 11.0235,
+        lng: 77.0012,
+        accelX: 0.1,
+        accelY: 0.1,
+        accelZ: 1.0,
+        gyroX: 0,
+        gyroY: 0,
+        gyroZ: 0,
+        speedKmh: 20,
+      },
+      { 'x-device-key': 'test-esp32-key-xyz' },
+    );
+    assert.equal(okGps.status, 200);
+    assert.equal(okGps.json.timestampStatus, 'server_fallback');
+
+    // RBAC: unrelated Vehicle User cannot calibrate another device
+    const deniedCal = await api('POST', '/api/sensors/devices/ESP32-CB-01/calibrate', 'tok-veh-2', {
+      accelOffsetX: 0.2,
+    });
+    assert.equal(deniedCal.status, 403);
+
+    // Coordinator persists calibration offsets
+    const okCal = await api('POST', '/api/sensors/devices/ESP32-CB-01/calibrate', 'tok-coord', {
+      accelOffsetX: 0.15,
+      accelOffsetY: -0.05,
+      accelOffsetZ: 0.02,
+      gyroOffsetX: 1.2,
+      gyroOffsetY: 0.4,
+      gyroOffsetZ: -0.3,
+    });
+    assert.equal(okCal.status, 200);
+    assert.equal(okCal.json.calibration.accelOffsetX, 0.15);
+    assert.ok(okCal.json.calibration.calibratedAt);
+
+    // Watchdog marks stale device Offline and heartbeat reconnects it
+    const targetDev = appHandle.store.db.snapshot.devices.find((d) => d.id === 'ESP32-CB-01');
+    assert.ok(targetDev);
+    targetDev.lastSeenAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    targetDev.status = 'Online';
+    targetDev.disconnectedAlertSent = false;
+
+    const timeoutCheck = await api('POST', '/api/sensors/check-timeouts', 'tok-coord');
+    assert.equal(timeoutCheck.status, 200);
+    assert.ok(timeoutCheck.json.disconnected.some((d: any) => d.id === 'ESP32-CB-01'));
+    assert.equal(targetDev.status, 'Offline');
+
+    const hb = await api(
+      'POST',
+      '/api/sensors/heartbeat',
+      undefined,
+      { deviceId: 'ESP32-CB-01', batteryPct: 80, gpsFix: true },
+      { 'x-device-key': 'test-esp32-key-xyz' },
+    );
+    assert.equal(hb.status, 200);
+    assert.equal(hb.json.status, 'Online');
+  });
+
+  it('runs Phase 2 dispatch accept, hospital rejection rerouting, arrival alerts, road closures, and notification providers', async () => {
+    const incRes = await api('POST', '/api/incidents', 'tok-coord', {
+      title: 'Phase 2 Lifecycle Test',
+      locationName: 'Peelamedu Flyover',
+      corridor: 'Avinashi Road',
+      lat: 11.025,
+      lng: 77.005,
+      vehicleCount: 2,
+    });
+    assert.equal(incRes.status, 201);
+    const incId: string = incRes.json.id;
+
+    await api('POST', `/api/incidents/${incId}/verify`, 'tok-coord', {
+      action: 'confirm',
+      priority: 'Critical',
+    });
+
+    const rec = await api('POST', '/api/dispatch/recommend', 'tok-coord', { incidentId: incId });
+    const best = rec.json.jointOptions[0];
+    const disp = await api('POST', '/api/dispatch/confirm', 'tok-coord', {
+      incidentId: incId,
+      ambulanceId: best.ambulanceId,
+      hospitalId: best.hospitalId,
+    });
+    assert.equal(disp.status, 200);
+
+    // Dispatch accept RBAC & success
+    assert.equal((await api('POST', '/api/dispatch/accept', 'tok-veh-1', { incidentId: incId })).status, 403);
+    const accepted = await api('POST', '/api/dispatch/accept', 'tok-amb', { incidentId: incId });
+    assert.equal(accepted.status, 200);
+    assert.ok(accepted.json.missionAcceptedAt);
+
+    // Hospital rejection appends rejectedHospitalIds & returns eligible alternatives
+    const rejected = await api('POST', `/api/hospitals/${best.hospitalId}/response`, 'tok-hosp', {
+      incidentId: incId,
+      status: 'Rejected',
+      note: 'All trauma bays occupied.',
+    });
+    assert.equal(rejected.status, 200);
+    assert.ok(rejected.json.rejectedHospitalIds.includes(best.hospitalId));
+    assert.ok(Array.isArray(rejected.json.recommendedAlternatives) && rejected.json.recommendedAlternatives.length > 0);
+    assert.ok(rejected.json.recommendedAlternatives.every((h: any) => h.hospitalId !== best.hospitalId && h.eligible));
+
+    // Re-dispatching to the rejected hospital must return 409 Conflict
+    const blockedRedispatch = await api('POST', '/api/dispatch/confirm', 'tok-coord', {
+      incidentId: incId,
+      ambulanceId: best.ambulanceId,
+      hospitalId: best.hospitalId,
+    });
+    assert.equal(blockedRedispatch.status, 409);
+
+    // Re-route to top alternative & notify arrival
+    const altHospId = rejected.json.recommendedAlternatives[0].hospitalId;
+    const notifyArr = await api('POST', `/api/hospitals/${altHospId}/notify-arrival`, 'tok-amb', {
+      incidentId: incId,
+      etaMinutes: 6,
+    });
+    assert.equal(notifyArr.status, 200);
+    assert.ok(notifyArr.json.notifiedAt);
+
+    // Road closure CRUD + hazard-aware optimize + route select
+    const closure = await api('POST', '/api/routes/closures', 'tok-coord', {
+      label: 'Avinashi Midpoint Closure',
+      lat: 11.021,
+      lng: 76.992,
+      radiusMeters: 450,
+      reason: 'Waterlogging obstruction',
+    });
+    assert.equal(closure.status, 201);
+    const closureId = closure.json.id;
+
+    const listClosures = await api('GET', '/api/routes/closures', 'tok-coord');
+    assert.equal(listClosures.status, 200);
+    assert.ok(listClosures.json.some((c: any) => c.id === closureId));
+
+    const opt = await api('POST', '/api/routes/optimize', 'tok-coord', {
+      from: [11.01, 76.95],
+      to: [11.03, 77.01],
+      corridorName: 'Avinashi Road',
+      avoidHazards: true,
+    });
+    assert.equal(opt.status, 200);
+    assert.ok(Array.isArray(opt.json.alternatives) && opt.json.alternatives.length >= 2);
+    assert.equal(opt.json.trafficProvider, 'SIMULATED');
+
+    const selected = await api('POST', '/api/routes/select', 'tok-coord', {
+      incidentId: incId,
+      route: opt.json.alternatives[0],
+      leg: 'scene',
+    });
+    assert.equal(selected.status, 200);
+    assert.equal(selected.json.selectedRouteId, opt.json.alternatives[0].id);
+
+    const delClosure = await api('DELETE', `/api/routes/closures/${closureId}`, 'tok-coord');
+    assert.equal(delClosure.status, 200);
+
+    // Notification providers report honest LIVE vs UNAVAILABLE status & retry returns stats
+    const providers = await api('GET', '/api/notifications/providers', 'tok-coord');
+    assert.equal(providers.status, 200);
+    const inApp = providers.json.find((p: any) => p.channel === 'in_app');
+    const sms = providers.json.find((p: any) => p.channel === 'sms');
+    assert.equal(inApp?.statusLabel, 'LIVE');
+    assert.equal(sms?.statusLabel, 'UNAVAILABLE');
+
+    const retry = await api('POST', '/api/notifications/retry', 'tok-coord');
+    assert.equal(retry.status, 200);
+    assert.equal(typeof retry.json.retried, 'number');
+    assert.equal(typeof retry.json.delivered, 'number');
+    assert.equal(typeof retry.json.unavailable, 'number');
+  });
 });

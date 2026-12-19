@@ -117,6 +117,12 @@ export function LandingPage() {
 
           <div className="hidden md:flex items-center gap-4 shrink-0">
             <Link
+              to="/sos"
+              className="text-sm font-semibold text-[#E52B32] hover:text-[#D02229] transition-colors whitespace-nowrap shrink-0"
+            >
+              Citizen SOS
+            </Link>
+            <Link
               to="/login"
               className="text-sm font-medium text-[#17191D] hover:text-[#E52B32] transition-colors whitespace-nowrap shrink-0"
             >

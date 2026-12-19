@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Search, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, Camera, Check, Search, ShieldAlert, Wrench, X } from 'lucide-react';
 import { EmergencyMap } from '../components/EmergencyMap.tsx';
 import {
+  DataSourceTag,
   formatTimeShort,
   incidentStatusColorClass,
   priorityColorClass,
 } from '../components/StatusText.tsx';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
-import { optimizeDispatchCombinations, rankAmbulances, rankHospitals } from '../lib/engines.ts';
+import { deriveMissionLifecycle, optimizeDispatchCombinations, rankAmbulances, rankHospitals } from '../lib/engines.ts';
 import type { IncidentPriority, IncidentStatus } from '../types/ecosystem.ts';
 
 const STATUS_FILTERS: ('All' | IncidentStatus)[] = [
@@ -43,6 +44,8 @@ export function IncidentsPage() {
     confirmDispatch,
     updateIncidentStatus,
     submitHospitalResponse,
+    reportAmbulanceBreakdown,
+    acceptDispatch,
   } = useEcosystem();
 
   const [filter, setFilter] = useState<'All' | IncidentStatus>('All');
@@ -50,6 +53,10 @@ export function IncidentsPage() {
   const [priorityChoice, setPriorityChoice] = useState<IncidentPriority>('Critical');
   const [chosenAmbId, setChosenAmbId] = useState('');
   const [chosenHospId, setChosenHospId] = useState('');
+  const [showOverrideForm, setShowOverrideForm] = useState(false);
+  const [overridePriority, setOverridePriority] = useState<IncidentPriority>('Critical');
+  const [overrideReason, setOverrideReason] = useState('');
+  const [breakdownBusy, setBreakdownBusy] = useState(false);
 
   const filtered = useMemo(() => {
     return snapshot.incidents.filter((inc) => {
@@ -83,22 +90,30 @@ export function IncidentsPage() {
 
   const jointOptions = useMemo(() => {
     if (!activeIncident) return [];
-    const rejectedIds =
-      activeIncident.hospitalResponse?.status === 'Rejected' && activeIncident.assignedHospitalId
-        ? [activeIncident.assignedHospitalId]
-        : [];
+    const rejectedSet = new Set(activeIncident.rejectedHospitalIds ?? []);
+    if (activeIncident.hospitalResponse?.status === 'Rejected' && activeIncident.assignedHospitalId) {
+      rejectedSet.add(activeIncident.assignedHospitalId);
+    }
     return optimizeDispatchCombinations(
       activeIncident,
       snapshot.ambulances,
       snapshot.hospitals,
       snapshot.settings,
-      rejectedIds,
+      Array.from(rejectedSet),
     );
   }, [activeIncident, snapshot.ambulances, snapshot.hospitals, snapshot.settings]);
+
+  const lifecycleSteps = useMemo(
+    () => (activeIncident ? deriveMissionLifecycle(activeIncident) : []),
+    [activeIncident],
+  );
 
   useEffect(() => {
     if (!activeIncident) return;
     setPriorityChoice(activeIncident.priority);
+    setOverridePriority(activeIncident.priority);
+    setOverrideReason('');
+    setShowOverrideForm(false);
     const bestAmb = ambCandidates.find((a) => a.eligible)?.ambulanceId ?? '';
     const bestHosp = hospCandidates.find((h) => h.acceptanceStatus !== 'Closed')?.hospitalId ?? '';
     setChosenAmbId(activeIncident.assignedAmbulanceId || bestAmb);
@@ -216,7 +231,8 @@ export function IncidentsPage() {
                       <span className="text-[#D1D5DB]">·</span>
                       <span className={`font-medium ${incidentStatusColorClass(activeIncident.status)}`}>{activeIncident.status}</span>
                       <span className="text-[#D1D5DB]">·</span>
-                      <span className="text-[#6B7280]">{activeIncident.isSimulated ? 'Simulated event' : 'Live hardware'}</span>
+                      <span className="text-[#6B7280]">{activeIncident.isSimulated ? 'Simulated event' : 'Live source'}</span>
+                      <DataSourceTag label={activeIncident.isSimulated ? 'SIMULATED' : 'LIVE'} />
                     </div>
                     <h2 className="text-lg font-bold text-[#17191D]">{activeIncident.title}</h2>
                     <p className="text-xs text-[#4B5563]">
@@ -229,6 +245,14 @@ export function IncidentsPage() {
 
                   {/* Lifecycle action buttons */}
                   <div className="flex flex-wrap items-center gap-2">
+                    {activeIncident.assignedAmbulanceId && !activeIncident.missionAcceptedAt && !['Resolved', 'False Alarm'].includes(activeIncident.status) && (
+                      <button
+                        onClick={() => void acceptDispatch(activeIncident.id)}
+                        className="px-3 py-1.5 text-xs font-semibold bg-[#20A36B] hover:bg-[#187A50] text-white rounded-md transition-colors cursor-pointer"
+                      >
+                        Accept Assignment (Crew)
+                      </button>
+                    )}
                     {NEXT_STATUS_OPTIONS[activeIncident.status]
                       .filter((st) => st !== 'False Alarm' && activeIncident.status !== 'Pending Verification')
                       .map((nextSt) => (
@@ -242,6 +266,37 @@ export function IncidentsPage() {
                       ))}
                   </div>
                 </div>
+
+                {/* 13-Stage Mission Lifecycle Progress Bar */}
+                {lifecycleSteps.length > 0 && (
+                  <div className="pt-2 border-t border-[#E5E7EB]">
+                    <div className="flex items-center justify-between text-[11px] text-[#6B7280] mb-1.5">
+                      <span className="font-semibold text-[#17191D]">13-Stage Mission Lifecycle</span>
+                      <span className="font-mono tabular-nums">
+                        {lifecycleSteps.filter((s) => s.state === 'completed').length}/13 completed
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 lg:grid-cols-13 gap-1">
+                      {lifecycleSteps.map((step) => (
+                        <div
+                          key={step.key}
+                          title={`${step.stepNumber}. ${step.label}${step.detail ? ` — ${step.detail}` : ''}`}
+                          className={`px-1.5 py-1 rounded text-[10px] font-medium truncate text-center border ${
+                            step.state === 'completed'
+                              ? 'bg-[#F0F9F4] border-[#20A36B]/40 text-[#187A50]'
+                              : step.state === 'active'
+                                ? 'bg-[#F0F7FF] border-[#238BFF]/60 text-[#1B6EC2] font-bold'
+                                : step.state === 'blocked'
+                                  ? 'bg-[#FEF2F2] border-[#E52B32]/50 text-[#E52B32]'
+                                  : 'bg-[#F9FAFB] border-[#E5E7EB] text-[#6B7280]'
+                          }`}
+                        >
+                          {step.stepNumber}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Verification Gate */}
                 {activeIncident.status === 'Pending Verification' && (
@@ -300,11 +355,106 @@ export function IncidentsPage() {
                 />
               </div>
 
+              {/* Citizen SOS Report Evidence */}
+              {activeIncident.citizenReport && (
+                <div className="bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-3 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Camera className="w-4 h-4 text-[#E52B32]" />
+                      <h3 className="text-sm font-bold text-[#17191D]">Citizen SOS submission</h3>
+                      <DataSourceTag label={activeIncident.isSimulated ? 'SIMULATED' : 'LIVE'} />
+                    </div>
+                    <span className="font-mono text-xs font-semibold text-[#17191D] tabular-nums">
+                      Track: {activeIncident.citizenReport.trackingCode}
+                    </span>
+                  </div>
+
+                  {activeIncident.citizenReport.cancellationRequestedAt && (
+                    <div className="p-3 rounded-md bg-[#FFF8EB] border border-[#F0A52B]/60 flex items-start gap-2.5 text-xs">
+                      <AlertTriangle className="w-4 h-4 text-[#B86E00] shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-[#9A5B00]">
+                          Reporter requested cancellation · {formatTimeShort(activeIncident.citizenReport.cancellationRequestedAt)}
+                        </div>
+                        <p className="text-[#4B5563]">
+                          {activeIncident.citizenReport.cancellationReason || 'No reason provided.'} Confirmed emergencies are never auto-dismissed — verify before cancelling.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeIncident.citizenReport.duplicateOfIncidentId && (
+                    <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#E52B32]/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[#17191D]">
+                        <span className="font-bold text-[#E52B32]">Possible duplicate:</span>{' '}
+                        Reported near active incident{' '}
+                        <span className="font-mono font-semibold">{activeIncident.citizenReport.duplicateOfIncidentId}</span> (within 350 m / 30 min).
+                      </span>
+                      <button
+                        onClick={() => setSelectedIncidentId(activeIncident.citizenReport!.duplicateOfIncidentId!)}
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-[#D1D5DB] hover:border-[#17191D] text-[#17191D] rounded cursor-pointer"
+                      >
+                        Inspect {activeIncident.citizenReport.duplicateOfIncidentId}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid md:grid-cols-12 gap-4 text-xs">
+                    <div className={`${activeIncident.citizenReport.photoDataUrl ? 'md:col-span-8' : 'md:col-span-12'} space-y-2`}>
+                      <div className="grid sm:grid-cols-2 gap-2.5">
+                        <div className="p-2.5 rounded bg-[#F9FAFB] border border-[#E5E7EB]">
+                          <div className="text-[11px] text-[#6B7280]">Accident type</div>
+                          <div className="font-semibold text-[#17191D] mt-0.5">{activeIncident.citizenReport.accidentType}</div>
+                        </div>
+                        <div className="p-2.5 rounded bg-[#F9FAFB] border border-[#E5E7EB]">
+                          <div className="text-[11px] text-[#6B7280]">Location source</div>
+                          <div className="font-semibold text-[#17191D] mt-0.5">{activeIncident.citizenReport.locationSource}</div>
+                        </div>
+                        <div className="p-2.5 rounded bg-[#F9FAFB] border border-[#E5E7EB]">
+                          <div className="text-[11px] text-[#6B7280]">Reporter name (operator only)</div>
+                          <div className="font-semibold text-[#17191D] mt-0.5">
+                            {activeIncident.citizenReport.reporterName || 'Anonymous reporter'}
+                          </div>
+                        </div>
+                        <div className="p-2.5 rounded bg-[#F9FAFB] border border-[#E5E7EB]">
+                          <div className="text-[11px] text-[#6B7280]">Callback phone (operator only)</div>
+                          <div className="font-mono font-semibold text-[#17191D] tabular-nums mt-0.5">
+                            {activeIncident.citizenReport.reporterPhone || 'Not provided'}
+                          </div>
+                        </div>
+                      </div>
+                      {activeIncident.witnessNote && (
+                        <p className="text-[#4B5563] leading-relaxed pt-1">
+                          <span className="font-semibold text-[#17191D]">Description:</span> {activeIncident.witnessNote}
+                        </p>
+                      )}
+                    </div>
+                    {activeIncident.citizenReport.photoDataUrl && (
+                      <div className="md:col-span-4">
+                        <div className="border border-[#E5E7EB] rounded-md overflow-hidden bg-[#F9FAFB]">
+                          <img
+                            src={activeIncident.citizenReport.photoDataUrl}
+                            alt="Citizen SOS uploaded scene evidence"
+                            className="w-full h-36 object-cover"
+                          />
+                          <div className="px-2.5 py-1.5 text-[10px] font-mono text-[#6B7280] border-t border-[#E5E7EB]">
+                            Scene photo attached
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Explainable AI Priority Assessment */}
               <div className="bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h3 className="text-sm font-bold text-[#17191D]">AI-assisted priority assessment</h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-[#17191D]">AI-assisted priority assessment</h3>
+                      <DataSourceTag label={activeIncident.assessment.modelTier ?? 'RULE-BASED'} />
+                    </div>
                     <p className="text-xs text-[#4B5563] mt-0.5">
                       Explainable factor breakdown · Recommended:{' '}
                       <span className={`font-semibold ${priorityColorClass(activeIncident.assessment.recommendedPriority)}`}>
@@ -316,8 +466,73 @@ export function IncidentsPage() {
                       · Uncertainty: {activeIncident.assessment.uncertaintyLabel}
                     </p>
                   </div>
+                  {!['Resolved', 'False Alarm', 'Pending Verification'].includes(activeIncident.status) && (
+                    <button
+                      onClick={() => setShowOverrideForm((v) => !v)}
+                      className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-[#D1D5DB] hover:border-[#17191D] text-[#17191D] rounded cursor-pointer"
+                    >
+                      {showOverrideForm ? 'Close Override' : 'Override Priority'}
+                    </button>
+                  )}
                 </div>
+
+                {activeIncident.assessment.overriddenBy && (
+                  <div className="p-2.5 rounded bg-[#F0F7FF] border border-[#238BFF]/35 text-xs text-[#17191D]">
+                    <span className="font-semibold text-[#1B6EC2]">Manual override active:</span> Set to{' '}
+                    <span className={`font-semibold ${priorityColorClass(activeIncident.priority)}`}>{activeIncident.priority}</span> by{' '}
+                    <span className="font-medium">{activeIncident.assessment.overriddenBy}</span>
+                    {activeIncident.assessment.overrideReason ? ` — "${activeIncident.assessment.overrideReason}"` : ''}
+                  </div>
+                )}
+
+                {showOverrideForm && (
+                  <div className="p-3.5 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-2.5 text-xs">
+                    <div className="font-semibold text-[#17191D]">Manual priority override (audited)</div>
+                    <div className="grid sm:grid-cols-12 gap-2.5">
+                      <select
+                        value={overridePriority}
+                        onChange={(e) => setOverridePriority(e.target.value as IncidentPriority)}
+                        className="sm:col-span-3 h-8 px-2 bg-white border border-[#D1D5DB] rounded text-[#17191D]"
+                      >
+                        <option value="Critical">Critical</option>
+                        <option value="High">High</option>
+                        <option value="Moderate">Moderate</option>
+                        <option value="Low">Low</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={overrideReason}
+                        onChange={(e) => setOverrideReason(e.target.value)}
+                        placeholder="Required audit reason (e.g., dispatcher confirmed chest trauma)"
+                        className="sm:col-span-6 h-8 px-2.5 bg-white border border-[#D1D5DB] rounded text-[#17191D] placeholder:text-[#6B7280]"
+                      />
+                      <button
+                        disabled={overrideReason.trim().length < 4}
+                        onClick={async () => {
+                          await updateIncidentStatus(
+                            activeIncident.id,
+                            activeIncident.status,
+                            undefined,
+                            overridePriority,
+                            overrideReason.trim(),
+                          );
+                          setShowOverrideForm(false);
+                          setOverrideReason('');
+                        }}
+                        className="sm:col-span-3 h-8 px-3 bg-[#17191D] hover:bg-[#25282D] disabled:opacity-40 text-white font-semibold rounded cursor-pointer"
+                      >
+                        Apply Override
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <p className="text-xs text-[#4B5563] leading-relaxed">{activeIncident.assessment.explanation}</p>
+                {activeIncident.assessment.evidenceSummary && (
+                  <div className="text-[11px] font-mono text-[#4B5563] bg-[#F9FAFB] border border-[#E5E7EB] rounded px-3 py-2">
+                    Evidence: {activeIncident.assessment.evidenceSummary}
+                  </div>
+                )}
                 <div className="divide-y divide-[#E5E7EB] border-t border-[#E5E7EB]">
                   {activeIncident.assessment.factors.map((f) => (
                     <div key={f.label} className="py-2 flex items-center justify-between gap-4 text-xs">
@@ -344,9 +559,31 @@ export function IncidentsPage() {
                         </p>
                       </div>
                       {assignedAmb && assignedHosp && (
-                        <span className="text-xs text-[#187A50] font-semibold">
-                          Active: {assignedAmb.callsign} → {assignedHosp.shortName}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="text-xs text-[#187A50] font-semibold">
+                            Active: {assignedAmb.callsign} → {assignedHosp.shortName}
+                          </span>
+                          {['En Route', 'At Incident', 'Transporting Patient'].includes(activeIncident.status) && (
+                            <button
+                              disabled={breakdownBusy}
+                              onClick={async () => {
+                                setBreakdownBusy(true);
+                                try {
+                                  await reportAmbulanceBreakdown(
+                                    activeIncident.id,
+                                    'Mechanical failure reported en route.',
+                                  );
+                                } finally {
+                                  setBreakdownBusy(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-[#FFF8EB] border border-[#F0A52B]/70 text-[#9A5B00] hover:bg-[#FEEBC8] rounded cursor-pointer disabled:opacity-50"
+                            >
+                              <Wrench className="w-3 h-3" />
+                              {breakdownBusy ? 'Reporting...' : 'Report Breakdown'}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -445,6 +682,8 @@ export function IncidentsPage() {
                                 <th className="px-3 py-2 font-semibold">Ambulance</th>
                                 <th className="px-3 py-2 font-semibold">Hospital</th>
                                 <th className="px-3 py-2 font-semibold text-right">Amb+Hosp</th>
+                                <th className="px-3 py-2 font-semibold text-right">Dist.</th>
+                                <th className="px-3 py-2 font-semibold text-right">Traffic</th>
                                 <th className="px-3 py-2 font-semibold text-right">Suit.</th>
                                 <th className="px-3 py-2 font-semibold text-right">Total Cost</th>
                                 <th className="px-3 py-2 font-semibold">Explanation</th>
@@ -462,13 +701,19 @@ export function IncidentsPage() {
                                   <td className="px-3 py-2 text-right font-mono tabular-nums text-[#1B6EC2] font-medium">
                                     {opt.ambulanceTravelMin}+{opt.hospitalTravelMin}m
                                   </td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[#4B5563]">
+                                    {opt.totalDistanceKm !== undefined ? `${opt.totalDistanceKm.toFixed(1)} km` : '—'}
+                                  </td>
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[#B86E00]">
+                                    {opt.trafficPenalty !== undefined ? `+${opt.trafficPenalty.toFixed(1)}` : '—'}
+                                  </td>
                                   <td className="px-3 py-2 text-right font-mono tabular-nums text-[#17191D]">
                                     {opt.suitabilityPct}%
                                   </td>
                                   <td className="px-3 py-2 text-right font-mono tabular-nums text-[#187A50] font-bold">
                                     {opt.totalCost}
                                   </td>
-                                  <td className="px-3 py-2 text-[#4B5563] max-w-[200px] truncate" title={opt.explanation}>
+                                  <td className="px-3 py-2 text-[#4B5563] max-w-[180px] truncate" title={opt.explanation}>
                                     {opt.explanation}
                                   </td>
                                   <td className="px-3 py-2 text-right">

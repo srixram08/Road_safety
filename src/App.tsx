@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { EcosystemProvider, useEcosystem } from './context/EcosystemContext.tsx';
+import { CitizenSosPage } from './pages/CitizenSosPage.tsx';
 import { CommandCenter } from './pages/CommandCenter.tsx';
 import { DetectionPage } from './pages/DetectionPage.tsx';
 import { DigitalTwinPage } from './pages/DigitalTwinPage.tsx';
@@ -33,6 +34,7 @@ function AuthenticatedApp() {
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/sos" element={<CitizenSosPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     );
@@ -41,6 +43,7 @@ function AuthenticatedApp() {
   return (
     <Routes>
       <Route path="/landing" element={<LandingPage />} />
+      <Route path="/sos" element={<CitizenSosPage />} />
       <Route path="/login" element={<Navigate to="/" replace />} />
       <Route
         path="/*"
@@ -48,6 +51,7 @@ function AuthenticatedApp() {
           <AppShell>
             <Routes>
               <Route path="/" element={<CommandCenter />} />
+              <Route path="/sos-portal" element={<CitizenSosPage embedded />} />
               <Route path="/incidents" element={<IncidentsPage />} />
               <Route path="/detection" element={<DetectionPage />} />
               <Route path="/fleet" element={<FleetPage />} />

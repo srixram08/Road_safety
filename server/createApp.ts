@@ -3,17 +3,22 @@ import http from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   assessIncidentPriority,
-  buildLocalRoutes,
+  computeHazardAwareLocalRoutes,
+  ESP32_HARDWARE_GUIDE,
+  ESP32_INTEGRATION_CONTRACT,
   evaluateBaselineAccidentModel,
+  evaluateRouteHazardsAndClosures,
   evaluateSensorReading,
+  haversineKm,
   optimizeDispatchCombinations,
   rankAmbulances,
   rankHospitals,
   runDigitalTwinComparison,
   sampleRoutePosition,
+  validateEventTimestamp,
+  validateGpsCoordinates,
 } from '../src/lib/engines.ts';
 import type {
-  Ambulance,
   AmbulanceStatus,
   AuditLogEntry,
   DigitalTwinScenarioResult,
@@ -23,7 +28,9 @@ import type {
   Incident,
   IncidentPriority,
   IncidentStatus,
+  NotificationCategory,
   NotificationItem,
+  RoadClosure,
   RouteOption,
   SensorDevice,
   UserRole,
@@ -38,7 +45,14 @@ import {
   type VerifiedActor,
 } from './auth.ts';
 import { MqttBridgeService } from './mqttService.ts';
+import { NotificationService } from './notificationService.ts';
 import { DurableStore } from './store.ts';
+import { evaluateEnvironment } from './envCheck.ts';
+import { BoundedJobQueue } from './jobQueue.ts';
+import { log } from './logger.ts';
+import { computeHotspotTrends, MlModelRegistry, predictWithModel } from './mlPipeline.ts';
+import { SlidingWindowRateLimiter } from './rateLimiter.ts';
+import { TrafficService } from './trafficService.ts';
 
 export interface CreateAppOptions {
   storePath?: string;
@@ -71,6 +85,48 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
   const requireAuth = createAuthMiddleware(store, verifier);
   const requireTelemetryAuth = createTelemetryAuthMiddleware(store, verifier);
 
+  const VALID_ACCIDENT_TYPES = [
+    'Vehicle Collision',
+    'Two-Wheeler / Pedestrian',
+    'Rollover',
+    'Multi-Vehicle Pileup',
+    'Fire / Smoke',
+    'Medical Distress / SOS',
+  ] as const;
+
+  const rateLimiter = new SlidingWindowRateLimiter();
+  const jobQueue = new BoundedJobQueue();
+  const trafficService = new TrafficService();
+  const mlRegistry = new MlModelRegistry();
+
+  function verifyImageMagicBytes(dataUrl: string): boolean {
+    const match = dataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) return false;
+    const mime = match[1];
+    let buf: Buffer;
+    try {
+      buf = Buffer.from(match[2].slice(0, 64), 'base64');
+    } catch {
+      return false;
+    }
+    if (buf.length < 12) return false;
+    if (mime === 'jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    if (mime === 'png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    if (mime === 'webp') {
+      return buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    }
+    return false;
+  }
+
+  function makeTrackingCode(): string {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let out = 'RRX-';
+    for (let i = 0; i < 6; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  }
+
   function broadcast(type: string, payload: unknown) {
     const msg = JSON.stringify({ type, payload, ts: new Date().toISOString() });
     for (const client of wss.clients) {
@@ -79,6 +135,9 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       }
     }
   }
+
+  const notifications = new NotificationService(store, broadcast);
+  const dispatchInFlight = new Set<string>();
 
   function appendAudit(
     actorName: string,
@@ -119,19 +178,57 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     title: string,
     message: string,
     incidentId?: string,
+    opts?: {
+      category?: NotificationCategory;
+      dedupKey?: string;
+      recipientRole?: UserRole;
+      targetId?: string;
+    },
   ) {
-    const item: NotificationItem = {
-      id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-      timestamp: new Date().toISOString(),
+    return notifications.dispatch({
       severity,
       title,
       message,
       incidentId,
-      read: false,
-    };
-    store.db.snapshot.notifications = [item, ...store.db.snapshot.notifications].slice(0, 60);
-    store.schedulePersist();
-    broadcast('notification:push', item);
+      channel: 'in_app',
+      category: opts?.category ?? 'control_room',
+      dedupKey: opts?.dedupKey,
+      recipientRole: opts?.recipientRole,
+      targetId: opts?.targetId,
+    });
+  }
+
+  function checkDisconnectedDevices(): SensorDevice[] {
+    const now = Date.now();
+    const newlyDisconnected: SensorDevice[] = [];
+    for (const dev of store.db.snapshot.devices) {
+      if (dev.mode !== 'Hardware' && dev.status !== 'Online') continue;
+      const timeoutSec = dev.disconnectTimeoutSec ?? 90;
+      const ageSec = (now - new Date(dev.lastSeenAt).getTime()) / 1000;
+      if (ageSec > timeoutSec && !dev.disconnectedAlertSent) {
+        dev.status = 'Offline';
+        dev.disconnectedAlertSent = true;
+        newlyDisconnected.push(dev);
+        broadcast('device:update', dev);
+        pushNotification(
+          'warning',
+          `Device Offline · ${dev.id}`,
+          `${dev.vehicleLabel} has not reported a heartbeat for ${Math.round(ageSec)}s (timeout ${timeoutSec}s).`,
+          undefined,
+          { category: 'device_disconnect', dedupKey: `disc:${dev.id}`, targetId: dev.id },
+        );
+        appendAudit(
+          'Watchdog Service',
+          'Super Administrator',
+          'system:watchdog',
+          'DEVICE_DISCONNECTED',
+          dev.id,
+          `${dev.id} marked Offline after ${Math.round(ageSec)}s silence.`,
+        );
+      }
+    }
+    if (newlyDisconnected.length > 0) store.schedulePersist();
+    return newlyDisconnected;
   }
 
   function nextIncidentId(): string {
@@ -146,10 +243,33 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     from: [number, number],
     to: [number, number],
     corridorName: string,
-  ): Promise<{ fastest: RouteOption; alternative: RouteOption }> {
-    const local = buildLocalRoutes(from, to, store.db.snapshot.settings.trafficMultiplier, corridorName);
+    avoidHazards = true,
+  ): Promise<{
+    fastest: RouteOption;
+    alternative: RouteOption;
+    alternatives: RouteOption[];
+    trafficProvider: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE';
+  }> {
+    const trafficEstimate = await trafficService.estimateCorridorTraffic(
+      from,
+      to,
+      store.db.snapshot.settings.trafficMultiplier,
+    );
+    const hazards = avoidHazards ? store.db.snapshot.hazards : [];
+    const closures = avoidHazards ? (store.db.snapshot.roadClosures ?? []) : [];
+    const local = computeHazardAwareLocalRoutes(
+      from,
+      to,
+      trafficEstimate.multiplier,
+      corridorName,
+      hazards,
+      closures,
+    );
+    const liveTrafficConfigured = trafficEstimate.provider === 'LIVE_PROVIDER';
+    const trafficProvider: 'SIMULATED' | 'LIVE_PROVIDER' | 'UNAVAILABLE' = trafficEstimate.provider;
+
     if (!store.db.snapshot.settings.osrmEnabled) {
-      return local;
+      return { ...local, trafficProvider };
     }
 
     try {
@@ -158,53 +278,59 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       const url = `https://router.project-osrm.org/route/v1/driving/${from[1]},${from[0]};${to[1]},${to[0]}?overview=full&geometries=geojson&alternatives=true`;
       const res = await fetch(url, { signal: controller.signal });
       clearTimeout(timer);
-      if (!res.ok) return local;
+      if (!res.ok) return { ...local, trafficProvider };
       const data = (await res.json()) as {
         routes?: { distance: number; duration: number; geometry: { coordinates: [number, number][] } }[];
       };
       const routes = data.routes ?? [];
-      if (!routes.length) return local;
+      if (!routes.length) return { ...local, trafficProvider };
 
       const toLatLng = (coords: [number, number][]): [number, number][] =>
         coords.map(([lng, lat]) => [Number(lat.toFixed(6)), Number(lng.toFixed(6))]);
 
-      const r0 = routes[0];
-      const fastest: RouteOption = {
-        id: `rt-osrm-${Date.now().toString(36)}`,
-        label: 'Fastest Route',
-        distanceKm: Number((r0.distance / 1000).toFixed(2)),
-        etaMinutes: Math.max(
-          2,
-          Math.round((r0.duration / 60) * Math.max(0.85, store.db.snapshot.settings.trafficMultiplier * 0.92)),
-        ),
-        trafficStatus: 'OSRM Live Geometry',
-        coordinates: toLatLng(r0.geometry.coordinates),
-        source: 'OSRM',
-        corridorName,
+      const osrmOptions: RouteOption[] = routes.slice(0, 3).map((r, idx) => {
+        const coords = toLatLng(r.geometry.coordinates);
+        const hEval = evaluateRouteHazardsAndClosures(coords, hazards, closures);
+        const baseEta = (r.duration / 60) * Math.max(0.85, store.db.snapshot.settings.trafficMultiplier * 0.92);
+        return {
+          id: `rt-osrm-${idx}-${Date.now().toString(36)}`,
+          label: idx === 0 ? 'Fastest Route' : idx === 1 ? 'Alternative Route' : 'Hazard-Avoidance Bypass',
+          distanceKm: Number((r.distance / 1000).toFixed(2)),
+          etaMinutes: Math.max(2, Math.round(baseEta + hEval.closurePenaltyMin)),
+          trafficStatus: liveTrafficConfigured ? 'OSRM Live Geometry' : 'OSRM Live Geometry',
+          coordinates: coords,
+          source: 'OSRM',
+          corridorName: idx === 0 ? corridorName : `${corridorName} (Alt ${idx})`,
+          hazardsCrossed: hEval.hazardsCrossed,
+          avoidsClosures: hEval.avoidsClosures,
+          closurePenaltyMin: hEval.closurePenaltyMin,
+          trafficProvider,
+        };
+      });
+
+      const merged = osrmOptions.length >= 2 ? osrmOptions : [osrmOptions[0], local.alternative, local.alternatives[2]].filter(Boolean);
+      merged.sort((a, b) => {
+        if ((a.avoidsClosures ? 0 : 1) !== (b.avoidsClosures ? 0 : 1)) {
+          return a.avoidsClosures ? -1 : 1;
+        }
+        return a.etaMinutes - b.etaMinutes;
+      });
+      merged.forEach((r, i) => {
+        r.routeRank = i + 1;
+      });
+
+      return {
+        fastest: merged[0],
+        alternative: merged[1] ?? local.alternative,
+        alternatives: merged,
+        trafficProvider,
       };
-      const r1 = routes[1];
-      const alternative: RouteOption = r1
-        ? {
-            id: `rt-osrm-alt-${Date.now().toString(36)}`,
-            label: 'Alternative Route',
-            distanceKm: Number((r1.distance / 1000).toFixed(2)),
-            etaMinutes: Math.max(
-              3,
-              Math.round((r1.duration / 60) * Math.max(0.85, store.db.snapshot.settings.trafficMultiplier * 0.92)),
-            ),
-            trafficStatus: 'OSRM Live Geometry',
-            coordinates: toLatLng(r1.geometry.coordinates),
-            source: 'OSRM',
-            corridorName: `${corridorName} (Alt)`,
-          }
-        : local.alternative;
-      return { fastest, alternative };
     } catch {
-      return local;
+      return { ...local, trafficProvider };
     }
   }
 
-  function processTelemetrySample(deviceId: string, body: Record<string, unknown>) {
+  function processTelemetrySample(deviceId: string, body: Record<string, unknown>, validatedTs?: string) {
     const snap = store.db.snapshot;
     const device = snap.devices.find((d) => d.id === deviceId);
     const thresholds = {
@@ -228,16 +354,29 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
         lng: Number(body.lng ?? device?.lng ?? 76.9685),
         prevMagnitudeG: prevMag,
         manualSos: Boolean(body.manualSos),
+        calibration: device?.calibration,
+        timestamp: validatedTs,
       },
       thresholds,
     );
 
     store.db.telemetryHistory[deviceId] = [...history, evaluated.telemetry].slice(-40);
     if (device) {
+      const wasDisconnected = device.disconnectedAlertSent;
       device.lastSeenAt = evaluated.telemetry.timestamp;
       device.lat = evaluated.telemetry.lat;
       device.lng = evaluated.telemetry.lng;
       device.status = evaluated.triggerCandidate ? 'Alert' : 'Online';
+      device.disconnectedAlertSent = false;
+      if (wasDisconnected) {
+        pushNotification(
+          'success',
+          `Device Reconnected · ${device.id}`,
+          `${device.vehicleLabel} resumed live telemetry.`,
+          undefined,
+          { category: 'device_disconnect', dedupKey: `recon:${device.id}`, targetId: device.id },
+        );
+      }
       broadcast('device:update', device);
     }
     store.schedulePersist();
@@ -339,6 +478,8 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
           broadcast('ambulance:update', amb);
         }
       }
+      checkDisconnectedDevices();
+      void jobQueue.processDue();
       if (moved) {
         store.db.snapshot.lastServerSyncAt = new Date().toISOString();
         store.schedulePersist();
@@ -374,18 +515,260 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
 
   // ===================== PUBLIC STATUS ENDPOINTS =====================
   app.get('/api/health', (_req, res) => {
+    const storeStats = store.getStats();
     res.json({
       ok: true,
       service: 'RapidResQ X API',
       authEnforced: true,
-      persistentStore: true,
+      persistentStore: storeStats.readable,
       activeClients: wss.clients.size,
       mqtt: mqttService.getStatus(),
+      traffic: trafficService.getStatus(),
     });
+  });
+
+  app.get('/api/ready', (_req, res) => {
+    const storeStats = store.getStats();
+    const ready = storeStats.readable;
+    res.status(ready ? 200 : 503).json({
+      ready,
+      storeReadable: storeStats.readable,
+      queue: jobQueue.getStats(),
+      mlModelVersion: mlRegistry.getActive().modelVersion,
+    });
+  });
+
+  app.get('/api/traffic/status', requireAuth, (_req, res) => {
+    res.json(trafficService.getStatus());
   });
 
   app.get('/api/mqtt/status', (_req, res) => {
     res.json(mqttService.getStatus());
+  });
+
+  app.get('/api/sensors/contract', (_req, res) => {
+    res.json(ESP32_INTEGRATION_CONTRACT);
+  });
+
+  app.get('/api/sensors/hardware-guide', (_req, res) => {
+    res.json(ESP32_HARDWARE_GUIDE);
+  });
+
+  // ===================== CITIZEN EMERGENCY SOS (PUBLIC + RATE-LIMITED) =====================
+  app.post('/api/citizen/sos', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rl = rateLimiter.check(`sos:${clientIp}`, 12, 10 * 60 * 1000);
+    res.setHeader('X-RateLimit-Limit', String(rl.limit));
+    res.setHeader('X-RateLimit-Remaining', String(rl.remaining));
+    if (!rl.allowed) {
+      return res.status(429).json({ error: 'Too many SOS requests. Please wait before submitting again.' });
+    }
+
+    const b = req.body ?? {};
+    const lat = Number(b.lat);
+    const lng = Number(b.lng);
+    if (Number.isNaN(lat) || Number.isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ error: 'Valid GPS coordinates (lat, lng) are required.' });
+    }
+
+    const accidentType = VALID_ACCIDENT_TYPES.includes(b.accidentType)
+      ? (b.accidentType as (typeof VALID_ACCIDENT_TYPES)[number])
+      : 'Vehicle Collision';
+
+    let photoDataUrl: string | undefined;
+    if (typeof b.photoDataUrl === 'string' && b.photoDataUrl.length > 0) {
+      if (
+        b.photoDataUrl.length > 480_000 ||
+        !verifyImageMagicBytes(b.photoDataUrl)
+      ) {
+        return res.status(400).json({ error: 'Photo must be a valid JPEG, PNG, or WebP image (signature-verified) under 350 KB.' });
+      }
+      photoDataUrl = b.photoDataUrl;
+    }
+
+    const nowMs = Date.now();
+    const nearbyDuplicate = store.db.snapshot.incidents.find((inc) => {
+      if (['Resolved', 'False Alarm'].includes(inc.status)) return false;
+      const ageMin = (nowMs - new Date(inc.detectedAt).getTime()) / 60000;
+      if (ageMin > 30) return false;
+      return haversineKm(inc.lat, inc.lng, lat, lng) <= 0.35;
+    });
+
+    const id = nextIncidentId();
+    const trackingCode = makeTrackingCode();
+    const nowIso = new Date().toISOString();
+    const description = String(b.description || '').trim().slice(0, 600);
+    const locationName = String(b.locationName || `GPS ${lat.toFixed(4)}, ${lng.toFixed(4)}`).trim().slice(0, 180);
+    const corridor = String(b.corridor || locationName).trim().slice(0, 120);
+    const reporterName = String(b.reporterName || '').trim().slice(0, 80) || undefined;
+    const reporterPhone = String(b.reporterPhone || '').trim().slice(0, 24) || undefined;
+    const locationSource: 'GPS' | 'Manual' = b.locationSource === 'GPS' ? 'GPS' : 'Manual';
+
+    const assessment = assessIncidentPriority({
+      vehicleCount: Math.max(1, Math.min(12, Number(b.vehicleCount || 1))),
+      corridor,
+      witnessNote: description,
+      incidentType: accidentType,
+      hasPhoto: Boolean(photoDataUrl),
+      manualSos: true,
+      verifiedByOperator: false,
+    });
+
+    const inc: Incident = {
+      id,
+      title: nearbyDuplicate
+        ? `Citizen SOS (Possible dup of ${nearbyDuplicate.id}) — ${accidentType}`
+        : `Citizen SOS — ${accidentType}`,
+      locationName,
+      corridor,
+      lat,
+      lng,
+      detectedAt: nowIso,
+      updatedAt: nowIso,
+      priority: assessment.recommendedPriority,
+      status: 'Pending Verification',
+      verificationStatus: 'Pending',
+      deliveryStage: 'Delivered',
+      source: 'Citizen SOS',
+      isSimulated: false,
+      ownerId: `citizen:${trackingCode}`,
+      vehicleCount: Math.max(1, Math.min(12, Number(b.vehicleCount || 1))),
+      witnessNote: description || `${accidentType} reported via Citizen SOS portal.`,
+      citizenReport: {
+        accidentType,
+        reporterName,
+        reporterPhone,
+        description: description || `${accidentType} reported via Citizen SOS portal.`,
+        photoDataUrl,
+        trackingCode,
+        locationSource,
+        duplicateOfIncidentId: nearbyDuplicate?.id,
+      },
+      assessment,
+      timeline: [
+        {
+          id: `tl-${Date.now().toString(36)}-csos`,
+          timestamp: nowIso,
+          actor: reporterName || 'Citizen Reporter',
+          stage: 'Detected',
+          detail: `Citizen SOS submitted (${accidentType}, ${locationSource} location${photoDataUrl ? ', photo attached' : ''})${
+            nearbyDuplicate ? ` · Flagged possible duplicate of ${nearbyDuplicate.id}` : ''
+          }.`,
+        },
+        {
+          id: `tl-${Date.now().toString(36)}-pend`,
+          timestamp: nowIso,
+          actor: 'RapidResQ X Dispatch Pipeline',
+          stage: 'Pending Verification',
+          detail: `Rule-based initial estimate: ${assessment.recommendedPriority} (${assessment.score}/100). Awaiting operator verification.`,
+        },
+      ],
+      notes: nearbyDuplicate ? `Possible duplicate of ${nearbyDuplicate.id} (within 350m, last 30m).` : '',
+    };
+
+    store.db.snapshot.incidents = [inc, ...store.db.snapshot.incidents];
+    store.schedulePersist();
+    broadcast('incident:upsert', inc);
+    pushNotification(
+      nearbyDuplicate ? 'warning' : 'critical',
+      `Citizen SOS · ${inc.id}`,
+      `${accidentType} at ${locationName}${nearbyDuplicate ? ` (possible dup of ${nearbyDuplicate.id})` : ''}.`,
+      inc.id,
+    );
+    appendAudit(
+      reporterName || 'Citizen Reporter',
+      'Vehicle User',
+      `citizen:${trackingCode}`,
+      'CITIZEN_SOS_SUBMITTED',
+      inc.id,
+      `Submitted ${accidentType} at ${locationName} (tracking ${trackingCode})${nearbyDuplicate ? `, possible duplicate of ${nearbyDuplicate.id}` : ''}.`,
+    );
+
+    res.status(201).json({
+      id: inc.id,
+      trackingCode,
+      status: inc.status,
+      recommendedPriority: inc.priority,
+      duplicateDetected: Boolean(nearbyDuplicate),
+      duplicateOfIncidentId: nearbyDuplicate?.id ?? null,
+      locationName: inc.locationName,
+      detectedAt: inc.detectedAt,
+    });
+  });
+
+  app.get('/api/citizen/sos/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const inc = store.db.snapshot.incidents.find(
+      (i) => i.id.toUpperCase() === code || i.citizenReport?.trackingCode?.toUpperCase() === code,
+    );
+    if (!inc) {
+      return res.status(404).json({ error: 'No incident found for that tracking code or incident ID.' });
+    }
+    const amb = store.db.snapshot.ambulances.find((a) => a.id === inc.assignedAmbulanceId);
+    const hosp = store.db.snapshot.hospitals.find((h) => h.id === inc.assignedHospitalId);
+    res.json({
+      id: inc.id,
+      trackingCode: inc.citizenReport?.trackingCode || inc.id,
+      status: inc.status,
+      priority: inc.priority,
+      source: inc.source,
+      accidentType: inc.citizenReport?.accidentType || inc.title,
+      locationName: inc.locationName,
+      detectedAt: inc.detectedAt,
+      updatedAt: inc.updatedAt,
+      ambulanceCallsign: amb?.callsign ?? null,
+      ambulanceEtaMin: inc.activeRoute?.etaMinutes ?? null,
+      hospitalShortName: hosp?.shortName ?? null,
+      hospitalResponseStatus: inc.hospitalResponse?.status ?? null,
+      cancellationRequested: Boolean(inc.citizenReport?.cancellationRequestedAt),
+      cancellationReason: inc.citizenReport?.cancellationReason ?? null,
+      timeline: inc.timeline.slice(-8).map((t) => ({
+        timestamp: t.timestamp,
+        stage: t.stage,
+        detail: t.detail,
+      })),
+    });
+  });
+
+  app.post('/api/citizen/sos/:code/cancel', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const inc = store.db.snapshot.incidents.find(
+      (i) => i.id.toUpperCase() === code || i.citizenReport?.trackingCode?.toUpperCase() === code,
+    );
+    if (!inc) {
+      return res.status(404).json({ error: 'No incident found for that tracking code or incident ID.' });
+    }
+    if (['Resolved', 'False Alarm'].includes(inc.status)) {
+      return res.status(409).json({ error: `Incident ${inc.id} is already ${inc.status}.` });
+    }
+    const reason = String(req.body?.reason || 'Reporter requested emergency cancellation.').trim().slice(0, 300);
+    const nowIso = new Date().toISOString();
+    if (inc.citizenReport) {
+      inc.citizenReport.cancellationRequestedAt = nowIso;
+      inc.citizenReport.cancellationReason = reason;
+    } else {
+      inc.notes = `${inc.notes ? `${inc.notes} | ` : ''}Cancel requested: ${reason}`;
+    }
+    inc.updatedAt = nowIso;
+    inc.timeline.push({
+      id: `tl-${Date.now().toString(36)}-creq`,
+      timestamp: nowIso,
+      actor: 'Citizen Reporter',
+      stage: 'Cancellation Requested',
+      detail: `Reporter requested cancellation: ${reason}. Pending operator review.`,
+    });
+    store.schedulePersist();
+    broadcast('incident:upsert', inc);
+    pushNotification('warning', `Cancel requested · ${inc.id}`, reason, inc.id);
+    appendAudit(
+      'Citizen Reporter',
+      'Vehicle User',
+      inc.ownerId,
+      'CITIZEN_CANCEL_REQUESTED',
+      inc.id,
+      `Cancellation requested for ${inc.id}: ${reason}`,
+    );
+    res.json({ ok: true, id: inc.id, cancellationRequestedAt: nowIso, reason });
   });
 
   // ===================== AUTHENTICATED SESSION =====================
@@ -617,8 +1000,26 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
         if (actor.role === 'Ambulance Operator') {
           return res.status(403).json({ error: 'Ambulance Operators cannot override incident priority.' });
         }
+        const prevPriority = inc.priority;
+        const reason = String(req.body?.priorityReason || req.body?.note || 'Manual coordinator override').slice(0, 260);
         inc.priority = priority;
         inc.assessment.overriddenBy = actor.displayName;
+        inc.assessment.overrideReason = reason;
+        inc.timeline.push({
+          id: `tl-${Date.now().toString(36)}-pov`,
+          timestamp: nowIso,
+          actor: actor.displayName,
+          stage: 'Priority Override',
+          detail: `Priority changed ${prevPriority} → ${priority}. Reason: ${reason}`,
+        });
+        appendAudit(
+          actor.displayName,
+          actor.role,
+          actor.uid,
+          'PRIORITY_OVERRIDDEN',
+          inc.id,
+          `Overrode ${inc.id} priority ${prevPriority} → ${priority}: ${reason}`,
+        );
       }
 
       if (status) {
@@ -714,11 +1115,137 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     res.json(store.db.telemetryHistory[req.params.id] ?? []);
   });
 
+  app.post(
+    '/api/sensors/devices/:id/calibrate',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator', 'Vehicle User'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const dev = store.db.snapshot.devices.find((d) => d.id === req.params.id);
+      if (!dev) return res.status(404).json({ error: 'Device not found.' });
+      if (actor.role === 'Vehicle User' && dev.ownerId !== actor.uid) {
+        return res.status(403).json({ error: 'Not authorized to calibrate another user device.' });
+      }
+      const b = req.body ?? {};
+      const calibration = {
+        accelOffsetX: Number(b.accelOffsetX ?? 0),
+        accelOffsetY: Number(b.accelOffsetY ?? 0),
+        accelOffsetZ: Number(b.accelOffsetZ ?? 0),
+        gyroOffsetX: Number(b.gyroOffsetX ?? 0),
+        gyroOffsetY: Number(b.gyroOffsetY ?? 0),
+        gyroOffsetZ: Number(b.gyroOffsetZ ?? 0),
+        calibratedAt: new Date().toISOString(),
+        calibratedBy: actor.displayName,
+      };
+      if (Object.values(calibration).slice(0, 6).some((v) => !Number.isFinite(v))) {
+        return res.status(400).json({ error: 'Calibration offsets must be finite numbers.' });
+      }
+      dev.calibration = calibration;
+      store.schedulePersist();
+      broadcast('device:update', dev);
+      appendAudit(actor.displayName, actor.role, actor.uid, 'DEVICE_CALIBRATED', dev.id, `Updated IMU zero-offset calibration for ${dev.id}.`);
+      res.json(dev);
+    },
+  );
+
+  app.post(
+    '/api/sensors/check-timeouts',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (_req, res) => {
+      const disconnected = checkDisconnectedDevices();
+      res.json({ checked: store.db.snapshot.devices.length, disconnected });
+    },
+  );
+
+  app.post('/api/sensors/heartbeat', requireTelemetryAuth, (req, res) => {
+    const b = req.body ?? {};
+    const deviceId = String(b.deviceId || 'ESP32-CB-01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const dev = store.db.snapshot.devices.find((d) => d.id === deviceId);
+    const serverTime = new Date().toISOString();
+    const ackId = `hb-${Date.now().toString(36)}`;
+    if (dev) {
+      const wasOffline = dev.status === 'Offline' || dev.disconnectedAlertSent;
+      dev.lastSeenAt = serverTime;
+      dev.status = 'Online';
+      dev.disconnectedAlertSent = false;
+      if (typeof b.batteryPct === 'number') dev.batteryPct = Math.max(0, Math.min(100, Math.round(b.batteryPct)));
+      if (typeof b.gsmSignalPct === 'number') dev.gsmSignalPct = Math.max(0, Math.min(100, Math.round(b.gsmSignalPct)));
+      if (typeof b.gpsFix === 'boolean') dev.gpsFix = b.gpsFix;
+      if (b.lat !== undefined && b.lng !== undefined) {
+        const gps = validateGpsCoordinates(b.lat, b.lng);
+        if (gps.valid) {
+          dev.lat = gps.lat;
+          dev.lng = gps.lng;
+        }
+      }
+      if (typeof b.firmwareVersion === 'string') dev.firmwareVersion = b.firmwareVersion.slice(0, 32);
+      dev.heartbeatCount = (dev.heartbeatCount ?? 0) + 1;
+      if (wasOffline) {
+        pushNotification('success', `Device Reconnected · ${dev.id}`, `${dev.vehicleLabel} restored heartbeat link.`, undefined, {
+          category: 'device_disconnect',
+          dedupKey: `recon:${dev.id}`,
+          targetId: dev.id,
+        });
+      }
+      store.schedulePersist();
+      broadcast('device:update', dev);
+    }
+    res.json({
+      ok: true,
+      ackId,
+      deviceId,
+      serverTime,
+      registered: Boolean(dev),
+      status: dev?.status ?? 'Unregistered',
+    });
+  });
+
   app.post('/api/sensors/telemetry', requireTelemetryAuth, (req, res) => {
     const b = req.body ?? {};
     const deviceId = String(b.deviceId || 'ESP32-CB-01').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-    const evaluated = processTelemetrySample(deviceId, b);
-    res.json(evaluated);
+    const eventId = typeof b.eventId === 'string' && b.eventId.trim() ? `${deviceId}:${b.eventId.trim().slice(0, 80)}` : '';
+    const ackId = `ack-${Date.now().toString(36)}`;
+    const serverTime = new Date().toISOString();
+
+    if (b.lat !== undefined || b.lng !== undefined) {
+      const gpsCheck = validateGpsCoordinates(b.lat, b.lng);
+      if (!gpsCheck.valid) {
+        return res.status(400).json({ error: gpsCheck.reason || 'Invalid GPS coordinates.' });
+      }
+      b.lat = gpsCheck.lat;
+      b.lng = gpsCheck.lng;
+    }
+
+    const tsCheck = validateEventTimestamp(b.timestamp);
+
+    if (eventId && store.hasProcessedEvent(eventId)) {
+      return res.json({
+        ok: true,
+        ackId,
+        serverTime,
+        timestampStatus: tsCheck.status,
+        duplicateDropped: true,
+        triggerCandidate: false,
+        reason: `Duplicate eventId (${b.eventId}) dropped.`,
+      });
+    }
+
+    const evaluated = processTelemetrySample(deviceId, b, tsCheck.iso);
+    if (eventId) {
+      store.markEventProcessed(eventId);
+      store.schedulePersist();
+    }
+    const dev = store.db.snapshot.devices.find((d) => d.id === deviceId);
+    res.json({
+      ...evaluated,
+      ok: true,
+      ackId,
+      serverTime,
+      timestampStatus: tsCheck.status,
+      duplicateDropped: false,
+      dataLabel: dev?.mode === 'Hardware' && req.headers['x-device-key'] ? 'LIVE' : 'SIMULATED',
+    });
   });
 
   // ===================== AMBULANCES & JOINT DISPATCH =====================
@@ -754,10 +1281,14 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
   app.post('/api/dispatch/recommend', requireAuth, (req, res) => {
     const inc = store.db.snapshot.incidents.find((i) => i.id === req.body?.incidentId);
     if (!inc) return res.status(404).json({ error: 'Incident not found' });
-    const rejectedIds = inc.hospitalResponse?.status === 'Rejected' && inc.assignedHospitalId ? [inc.assignedHospitalId] : [];
+    const rejectedSet = new Set(inc.rejectedHospitalIds ?? []);
+    if (inc.hospitalResponse?.status === 'Rejected' && inc.assignedHospitalId) {
+      rejectedSet.add(inc.assignedHospitalId);
+    }
+    const rejectedIds = Array.from(rejectedSet);
     res.json({
       candidates: rankAmbulances(inc, store.db.snapshot.ambulances, store.db.snapshot.settings),
-      hospitalMatches: rankHospitals(inc, store.db.snapshot.hospitals, store.db.snapshot.settings.trafficMultiplier),
+      hospitalMatches: rankHospitals(inc, store.db.snapshot.hospitals, store.db.snapshot.settings.trafficMultiplier, rejectedIds),
       jointOptions: optimizeDispatchCombinations(
         inc,
         store.db.snapshot.ambulances,
@@ -775,63 +1306,193 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     async (req, res) => {
       const actor = req.actor!;
       const { incidentId, ambulanceId, hospitalId, isOverride } = req.body ?? {};
+      const lockInc = `inc:${String(incidentId)}`;
+      const lockAmb = `amb:${String(ambulanceId)}`;
+      if (dispatchInFlight.has(lockInc) || dispatchInFlight.has(lockAmb)) {
+        return res.status(409).json({ error: 'Concurrent dispatch already in progress for this incident or ambulance.' });
+      }
+      dispatchInFlight.add(lockInc);
+      dispatchInFlight.add(lockAmb);
+      try {
+        const inc = store.db.snapshot.incidents.find((i) => i.id === incidentId);
+        const amb = store.db.snapshot.ambulances.find((a) => a.id === ambulanceId);
+        const hosp = store.db.snapshot.hospitals.find((h) => h.id === hospitalId);
+
+        if (!inc || !amb || !hosp) {
+          return res.status(404).json({ error: 'Incident, ambulance, or hospital not found.' });
+        }
+        if (amb.status !== 'Available' && amb.currentIncidentId !== inc.id) {
+          return res.status(409).json({ error: `Cannot assign ${amb.callsign}: status is ${amb.status}.` });
+        }
+        if (hosp.acceptanceStatus === 'Closed') {
+          return res.status(409).json({ error: `Cannot route to ${hosp.shortName}: hospital is closed.` });
+        }
+        if (inc.rejectedHospitalIds?.includes(hosp.id)) {
+          return res.status(409).json({ error: `Cannot route to ${hosp.shortName}: hospital previously rejected ${inc.id}.` });
+        }
+
+        const routesToScene = await computeRouteWithFallback([amb.lat, amb.lng], [inc.lat, inc.lng], inc.corridor, true);
+        const routesToHospital = await computeRouteWithFallback([inc.lat, inc.lng], [hosp.lat, hosp.lng], inc.corridor, true);
+        const nowIso = new Date().toISOString();
+
+        amb.status = 'En Route';
+        amb.currentIncidentId = inc.id;
+        amb.destinationHospitalId = hosp.id;
+        amb.activeRoute = routesToScene.fastest.coordinates;
+        amb.routeProgress = 0.02;
+        amb.speedKmh = 48;
+        amb.lastUpdatedAt = nowIso;
+
+        inc.assignedAmbulanceId = amb.id;
+        inc.assignedHospitalId = hosp.id;
+        inc.status = 'En Route';
+        inc.verificationStatus = 'Verified';
+        inc.deliveryStage = 'Delivered';
+        inc.hospitalNotifiedAt = nowIso;
+        inc.selectedRouteId = routesToScene.fastest.id;
+        inc.activeRoute = routesToScene.fastest;
+        inc.altRoute = routesToScene.alternative;
+        inc.hospitalRoute = routesToHospital.fastest;
+        inc.hospitalResponse = {
+          incidentId: inc.id,
+          hospitalId: hosp.id,
+          status: 'Pending',
+          note: 'Advance arrival notification sent to emergency desk.',
+          respondedAt: nowIso,
+          respondedBy: 'Dispatch Engine',
+        };
+        inc.updatedAt = nowIso;
+        inc.timeline.push({
+          id: `tl-${Date.now().toString(36)}`,
+          timestamp: nowIso,
+          actor: actor.displayName,
+          stage: 'Dispatched',
+          detail: `${isOverride ? 'Manual override: ' : ''}${amb.callsign} dispatched (${routesToScene.fastest.etaMinutes} min ETA) · ${hosp.shortName} pre-notified.`,
+        });
+
+        store.schedulePersist();
+        broadcast('ambulance:update', amb);
+        broadcast('incident:upsert', inc);
+        notifications.dispatchMultiChannel(
+          {
+            severity: 'info',
+            title: `Dispatched · ${inc.id}`,
+            message: `${amb.callsign} assigned & en route (${routesToScene.fastest.etaMinutes}m). ${hosp.shortName} pre-notified.`,
+            category: 'ambulance_assignment',
+            incidentId: inc.id,
+            dedupKey: `disp:${inc.id}:${amb.id}:${hosp.id}`,
+            recipientRole: 'Ambulance Operator',
+          },
+          ['in_app', 'push'],
+        );
+        appendAudit(actor.displayName, actor.role, actor.uid, isOverride ? 'DISPATCH_OVERRIDE' : 'DISPATCH_APPROVED', inc.id, `Assigned ${amb.callsign} → ${hosp.shortName}.`);
+        res.json({ incident: inc, ambulance: amb, hospital: hosp });
+      } finally {
+        dispatchInFlight.delete(lockInc);
+        dispatchInFlight.delete(lockAmb);
+      }
+    },
+  );
+
+  app.post(
+    '/api/dispatch/accept',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator', 'Ambulance Operator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const { incidentId } = req.body ?? {};
       const inc = store.db.snapshot.incidents.find((i) => i.id === incidentId);
-      const amb = store.db.snapshot.ambulances.find((a) => a.id === ambulanceId);
-      const hosp = store.db.snapshot.hospitals.find((h) => h.id === hospitalId);
-
-      if (!inc || !amb || !hosp) {
-        return res.status(404).json({ error: 'Incident, ambulance, or hospital not found.' });
+      if (!inc) return res.status(404).json({ error: 'Incident not found.' });
+      if (!inc.assignedAmbulanceId) {
+        return res.status(409).json({ error: 'Incident has no assigned ambulance to accept.' });
       }
-      if (amb.status !== 'Available' && amb.currentIncidentId !== inc.id) {
-        return res.status(409).json({ error: `Cannot assign ${amb.callsign}: status is ${amb.status}.` });
-      }
-      if (hosp.acceptanceStatus === 'Closed') {
-        return res.status(409).json({ error: `Cannot route to ${hosp.shortName}: hospital is closed.` });
-      }
-
-      const routesToScene = await computeRouteWithFallback([amb.lat, amb.lng], [inc.lat, inc.lng], inc.corridor);
-      const routesToHospital = await computeRouteWithFallback([inc.lat, inc.lng], [hosp.lat, hosp.lng], inc.corridor);
       const nowIso = new Date().toISOString();
-
-      amb.status = 'En Route';
-      amb.currentIncidentId = inc.id;
-      amb.destinationHospitalId = hosp.id;
-      amb.activeRoute = routesToScene.fastest.coordinates;
-      amb.routeProgress = 0.02;
-      amb.speedKmh = 48;
-      amb.lastUpdatedAt = nowIso;
-
-      inc.assignedAmbulanceId = amb.id;
-      inc.assignedHospitalId = hosp.id;
-      inc.status = 'En Route';
-      inc.verificationStatus = 'Verified';
-      inc.deliveryStage = 'Delivered';
-      inc.activeRoute = routesToScene.fastest;
-      inc.altRoute = routesToScene.alternative;
-      inc.hospitalRoute = routesToHospital.fastest;
-      inc.hospitalResponse = {
-        incidentId: inc.id,
-        hospitalId: hosp.id,
-        status: 'Pending',
-        note: 'Advance arrival notification sent to emergency desk.',
-        respondedAt: nowIso,
-        respondedBy: 'Dispatch Engine',
-      };
+      inc.missionAcceptedAt = nowIso;
+      inc.missionAcceptedBy = actor.displayName;
       inc.updatedAt = nowIso;
       inc.timeline.push({
-        id: `tl-${Date.now().toString(36)}`,
+        id: `tl-${Date.now().toString(36)}-acc`,
         timestamp: nowIso,
         actor: actor.displayName,
-        stage: 'Dispatched',
-        detail: `${isOverride ? 'Manual override: ' : ''}${amb.callsign} dispatched (${routesToScene.fastest.etaMinutes} min ETA) · ${hosp.shortName} pre-notified.`,
+        stage: 'Ambulance Accepted',
+        detail: `${actor.displayName} confirmed mission acceptance.`,
+      });
+      store.schedulePersist();
+      broadcast('incident:upsert', inc);
+      pushNotification('success', `Mission Accepted · ${inc.id}`, `${actor.displayName} accepted assignment.`, inc.id, {
+        category: 'ambulance_assignment',
+        dedupKey: `acc:${inc.id}:${actor.uid}`,
+      });
+      appendAudit(actor.displayName, actor.role, actor.uid, 'MISSION_ACCEPTED', inc.id, `Accepted mission assignment for ${inc.id}.`);
+      res.json(inc);
+    },
+  );
+
+  app.post(
+    '/api/dispatch/breakdown',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const { incidentId, reason } = req.body ?? {};
+      const inc = store.db.snapshot.incidents.find((i) => i.id === incidentId);
+      if (!inc) return res.status(404).json({ error: 'Incident not found.' });
+      if (!inc.assignedAmbulanceId) {
+        return res.status(400).json({ error: 'Incident has no assigned ambulance to mark broken down.' });
+      }
+      const failedAmb = store.db.snapshot.ambulances.find((a) => a.id === inc.assignedAmbulanceId);
+      if (!failedAmb) return res.status(404).json({ error: 'Assigned ambulance not found.' });
+
+      const nowIso = new Date().toISOString();
+      const note = String(reason || 'Mechanical failure reported en route.').slice(0, 240);
+      failedAmb.status = 'Unavailable';
+      failedAmb.currentIncidentId = undefined;
+      failedAmb.destinationHospitalId = undefined;
+      failedAmb.activeRoute = undefined;
+      failedAmb.routeProgress = undefined;
+      failedAmb.speedKmh = 0;
+      failedAmb.lastUpdatedAt = nowIso;
+
+      inc.assignedAmbulanceId = undefined;
+      inc.status = 'Confirmed';
+      inc.updatedAt = nowIso;
+      inc.timeline.push({
+        id: `tl-${Date.now().toString(36)}-brk`,
+        timestamp: nowIso,
+        actor: actor.displayName,
+        stage: 'Ambulance Breakdown',
+        detail: `${failedAmb.callsign} unavailable (${note}). Re-queued for alternate dispatch.`,
       });
 
+      const rejectedIds =
+        inc.hospitalResponse?.status === 'Rejected' && inc.assignedHospitalId ? [inc.assignedHospitalId] : [];
+      const recommendedAlternatives = optimizeDispatchCombinations(
+        inc,
+        store.db.snapshot.ambulances,
+        store.db.snapshot.hospitals,
+        store.db.snapshot.settings,
+        rejectedIds,
+      ).slice(0, 5);
+
       store.schedulePersist();
-      broadcast('ambulance:update', amb);
+      broadcast('ambulance:update', failedAmb);
       broadcast('incident:upsert', inc);
-      pushNotification('info', `Dispatched · ${inc.id}`, `${amb.callsign} en route. ${hosp.shortName} notified.`, inc.id);
-      appendAudit(actor.displayName, actor.role, actor.uid, isOverride ? 'DISPATCH_OVERRIDE' : 'DISPATCH_APPROVED', inc.id, `Assigned ${amb.callsign} → ${hosp.shortName}.`);
-      res.json({ incident: inc, ambulance: amb, hospital: hosp });
+      pushNotification(
+        'critical',
+        `Unit Breakdown · ${failedAmb.callsign}`,
+        `${inc.id} returned to Confirmed queue. ${recommendedAlternatives.length} alternate dispatch options ready.`,
+        inc.id,
+      );
+      appendAudit(
+        actor.displayName,
+        actor.role,
+        actor.uid,
+        'AMBULANCE_BREAKDOWN',
+        inc.id,
+        `${failedAmb.callsign} marked Unavailable during ${inc.id}: ${note}`,
+      );
+
+      res.json({ incident: inc, failedAmbulance: failedAmb, recommendedAlternatives });
     },
   );
 
@@ -843,7 +1504,8 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
   app.post('/api/hospitals/match', requireAuth, (req, res) => {
     const inc = store.db.snapshot.incidents.find((i) => i.id === req.body?.incidentId);
     if (!inc) return res.status(404).json({ error: 'Incident not found' });
-    res.json(rankHospitals(inc, store.db.snapshot.hospitals, store.db.snapshot.settings.trafficMultiplier));
+    const rejectedIds = inc.rejectedHospitalIds ?? [];
+    res.json(rankHospitals(inc, store.db.snapshot.hospitals, store.db.snapshot.settings.trafficMultiplier, rejectedIds));
   });
 
   app.post(
@@ -869,20 +1531,89 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
         respondedAt: nowIso,
         respondedBy: actor.displayName,
       };
+
+      let recommendedAlternatives: ReturnType<typeof rankHospitals> = [];
+      if (status === 'Rejected') {
+        const prevRejected = new Set(inc.rejectedHospitalIds ?? []);
+        prevRejected.add(hosp.id);
+        inc.rejectedHospitalIds = Array.from(prevRejected);
+        recommendedAlternatives = rankHospitals(
+          inc,
+          store.db.snapshot.hospitals,
+          store.db.snapshot.settings.trafficMultiplier,
+          inc.rejectedHospitalIds,
+        ).filter((h) => h.eligible !== false).slice(0, 5);
+      }
+
       inc.updatedAt = nowIso;
       inc.timeline.push({
         id: `tl-${Date.now().toString(36)}`,
         timestamp: nowIso,
         actor: `${hosp.shortName} (${actor.displayName})`,
         stage: `Hospital ${status}`,
-        detail: inc.hospitalResponse.note,
+        detail: `${inc.hospitalResponse.note}${
+          status === 'Rejected' && recommendedAlternatives.length
+            ? ` · Top alternative: ${recommendedAlternatives[0].name} (${recommendedAlternatives[0].etaMinutes}m).`
+            : ''
+        }`,
       });
 
       store.schedulePersist();
       broadcast('incident:upsert', inc);
-      pushNotification(status === 'Accepted' ? 'success' : status === 'Rejected' ? 'critical' : 'warning', `${hosp.shortName} · ${status}`, `${inc.id}: ${inc.hospitalResponse.note}`, inc.id);
+      pushNotification(
+        status === 'Accepted' ? 'success' : status === 'Rejected' ? 'critical' : 'warning',
+        `${hosp.shortName} · ${status}`,
+        `${inc.id}: ${inc.hospitalResponse.note}${
+          status === 'Rejected' ? ` (${recommendedAlternatives.length} alternatives ready)` : ''
+        }`,
+        inc.id,
+        {
+          category: status === 'Rejected' ? 'hospital_rejection' : 'control_room',
+          dedupKey: `hosp:${inc.id}:${hosp.id}:${status}`,
+        },
+      );
       appendAudit(actor.displayName, actor.role, actor.uid, 'HOSPITAL_RESPONSE', inc.id, `${hosp.shortName} responded "${status}" for ${inc.id}.`);
-      res.json(inc);
+      res.json({ ...inc, recommendedAlternatives });
+    },
+  );
+
+  app.post(
+    '/api/hospitals/:id/notify-arrival',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator', 'Ambulance Operator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const hosp = store.db.snapshot.hospitals.find((h) => h.id === req.params.id);
+      if (!hosp) return res.status(404).json({ error: 'Hospital not found' });
+      const inc = store.db.snapshot.incidents.find((i) => i.id === req.body?.incidentId);
+      if (!inc) return res.status(404).json({ error: 'Incident not found' });
+      const nowIso = new Date().toISOString();
+      inc.hospitalArrivalNotifiedAt = nowIso;
+      inc.updatedAt = nowIso;
+      const etaNote = req.body?.etaMinutes ? `ETA ${Number(req.body.etaMinutes)} min` : 'imminent arrival';
+      inc.timeline.push({
+        id: `tl-${Date.now().toString(36)}-han`,
+        timestamp: nowIso,
+        actor: actor.displayName,
+        stage: 'Hospital Arrival Alert',
+        detail: `${hosp.shortName} notified of ${etaNote}.`,
+      });
+      store.schedulePersist();
+      broadcast('incident:upsert', inc);
+      notifications.dispatchMultiChannel(
+        {
+          severity: 'warning',
+          title: `Incoming Arrival · ${hosp.shortName}`,
+          message: `${inc.id} (${inc.priority}) — ${etaNote}. Prepare emergency bay.`,
+          category: 'hospital_arrival',
+          incidentId: inc.id,
+          dedupKey: `arrival:${inc.id}:${hosp.id}`,
+          recipientRole: 'Hospital Administrator',
+        },
+        ['in_app', 'sms'],
+      );
+      appendAudit(actor.displayName, actor.role, actor.uid, 'HOSPITAL_ARRIVAL_NOTIFIED', inc.id, `Sent arrival alert to ${hosp.shortName} (${etaNote}).`);
+      res.json({ ok: true, notifiedAt: nowIso, hospital: hosp.shortName });
     },
   );
 
@@ -897,9 +1628,14 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       const b = req.body ?? {};
       if (typeof b.icuBedsAvailable === 'number') hosp.icuBedsAvailable = Math.max(0, Math.round(b.icuBedsAvailable));
       if (typeof b.erBaysAvailable === 'number') hosp.erBaysAvailable = Math.max(0, Math.round(b.erBaysAvailable));
+      if (typeof b.totalBedsAvailable === 'number') hosp.totalBedsAvailable = Math.max(0, Math.round(b.totalBedsAvailable));
+      if (Array.isArray(b.specialistsAvailable)) {
+        hosp.specialistsAvailable = b.specialistsAvailable.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12);
+      }
       if (b.edReadiness && ['Ready', 'Busy', 'Diversion'].includes(b.edReadiness)) hosp.edReadiness = b.edReadiness;
       if (b.acceptanceStatus && ['Accepting', 'Conditional', 'Closed'].includes(b.acceptanceStatus)) hosp.acceptanceStatus = b.acceptanceStatus;
       hosp.resourcesVerified = true;
+      hosp.dataOrigin = 'VERIFIED_STAFF';
       hosp.lastVerifiedAt = new Date().toISOString();
 
       store.schedulePersist();
@@ -909,9 +1645,54 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
     },
   );
 
-  // ===================== ROUTES =====================
+  // ===================== ROUTES & ROAD CLOSURES =====================
+  app.get('/api/routes/closures', requireAuth, (_req, res) => {
+    res.json(store.db.snapshot.roadClosures ?? []);
+  });
+
+  app.post(
+    '/api/routes/closures',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const b = req.body ?? {};
+      const gps = validateGpsCoordinates(b.lat, b.lng);
+      if (!gps.valid) return res.status(400).json({ error: gps.reason || 'Valid coordinates required.' });
+      const closure: RoadClosure = {
+        id: `cls-${Date.now().toString(36)}`,
+        label: String(b.label || 'Road Closure').slice(0, 100),
+        lat: gps.lat,
+        lng: gps.lng,
+        radiusMeters: Math.max(100, Math.min(2000, Number(b.radiusMeters || 350))),
+        reason: String(b.reason || 'Temporary obstruction / emergency diversion').slice(0, 200),
+        active: true,
+        createdAt: new Date().toISOString(),
+        createdBy: actor.displayName,
+      };
+      store.db.snapshot.roadClosures = [closure, ...(store.db.snapshot.roadClosures ?? [])].slice(0, 30);
+      store.schedulePersist();
+      broadcast('closure:upsert', closure);
+      appendAudit(actor.displayName, actor.role, actor.uid, 'ROAD_CLOSURE_ADDED', closure.id, `Added road closure at ${closure.label}.`);
+      res.status(201).json(closure);
+    },
+  );
+
+  app.delete(
+    '/api/routes/closures/:id',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (req, res) => {
+      const prev = store.db.snapshot.roadClosures ?? [];
+      store.db.snapshot.roadClosures = prev.filter((c) => c.id !== req.params.id);
+      store.schedulePersist();
+      broadcast('closure:delete', { id: req.params.id });
+      res.json({ ok: true });
+    },
+  );
+
   app.post('/api/routes/optimize', requireAuth, async (req, res) => {
-    const { from, to, corridorName } = req.body ?? {};
+    const { from, to, corridorName, avoidHazards } = req.body ?? {};
     if (!Array.isArray(from) || !Array.isArray(to) || from.length !== 2 || to.length !== 2) {
       return res.status(400).json({ error: 'from and to [lat, lng] arrays are required.' });
     }
@@ -919,9 +1700,78 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
       [Number(from[0]), Number(from[1])],
       [Number(to[0]), Number(to[1])],
       String(corridorName || 'Urban Corridor'),
+      avoidHazards !== false,
     );
     res.json(result);
   });
+
+  app.post(
+    '/api/routes/select',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const { incidentId, route, leg } = req.body ?? {};
+      const inc = store.db.snapshot.incidents.find((i) => i.id === incidentId);
+      if (!inc) return res.status(404).json({ error: 'Incident not found.' });
+      if (!route || !Array.isArray(route.coordinates) || route.coordinates.length < 2) {
+        return res.status(400).json({ error: 'Valid route option with coordinates is required.' });
+      }
+      const routeOpt = route as RouteOption;
+      if (leg === 'hospital') {
+        inc.hospitalRoute = routeOpt;
+      } else {
+        inc.activeRoute = routeOpt;
+        inc.selectedRouteId = routeOpt.id;
+        if (inc.assignedAmbulanceId) {
+          const amb = store.db.snapshot.ambulances.find((a) => a.id === inc.assignedAmbulanceId);
+          if (amb) {
+            amb.activeRoute = routeOpt.coordinates;
+            amb.routeProgress = 0.02;
+            broadcast('ambulance:update', amb);
+          }
+        }
+      }
+      inc.updatedAt = new Date().toISOString();
+      inc.timeline.push({
+        id: `tl-${Date.now().toString(36)}-rt`,
+        timestamp: inc.updatedAt,
+        actor: actor.displayName,
+        stage: 'Route Selected',
+        detail: `Selected ${routeOpt.label} (${routeOpt.distanceKm} km, ETA ${routeOpt.etaMinutes} min).`,
+      });
+      store.schedulePersist();
+      broadcast('incident:upsert', inc);
+      appendAudit(actor.displayName, actor.role, actor.uid, 'ROUTE_SELECTED', inc.id, `Applied ${routeOpt.label} (${routeOpt.distanceKm} km).`);
+      res.json(inc);
+    },
+  );
+
+  // ===================== SHARED NOTIFICATIONS =====================
+  app.get('/api/notifications', requireAuth, (_req, res) => {
+    res.json(store.db.snapshot.notifications);
+  });
+
+  app.get('/api/notifications/providers', requireAuth, (_req, res) => {
+    res.json(notifications.getProviderStatuses());
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (_req, res) => {
+    store.db.snapshot.notifications = store.db.snapshot.notifications.map((n) => ({ ...n, read: true }));
+    store.schedulePersist();
+    broadcast('notifications:read-all', { ok: true });
+    res.json({ ok: true });
+  });
+
+  app.post(
+    '/api/notifications/retry',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    async (_req, res) => {
+      const stats = await notifications.retryPending();
+      res.json(stats);
+    },
+  );
 
   // ===================== RESPONDERS =====================
   app.get('/api/responders', requireAuth, (_req, res) => {
@@ -1085,10 +1935,111 @@ export function createRapidResQApp(options: CreateAppOptions = {}) {
         gyro: store.db.snapshot.settings.gyroThresholdDps,
       }),
       trainableBaseline: evaluateBaselineAccidentModel(),
+      logisticRegression: mlRegistry.getActive(),
     });
   });
 
-  // ===================== ADMIN USER ROLE MANAGEMENT =====================
+  // ===================== ML PIPELINE (GENUINE LOGISTIC REGRESSION) =====================
+  app.get('/api/ml/models', requireAuth, (_req, res) => {
+    res.json({
+      active: mlRegistry.getActive(),
+      versions: mlRegistry.list(),
+    });
+  });
+
+  app.post(
+    '/api/ml/train',
+    requireAuth,
+    requireRoles(['Super Administrator', 'Emergency Coordinator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const model = mlRegistry.retrain(store.db.snapshot.incidents);
+      appendAudit(
+        actor.displayName,
+        actor.role,
+        actor.uid,
+        'ML_MODEL_RETRAINED',
+        model.modelVersion,
+        `Trained ${model.modelVersion} (${model.datasetOrigin}, test F1=${model.testMetrics.f1Score}).`,
+      );
+      log('info', 'ml.model_trained', { version: model.modelVersion, origin: model.datasetOrigin, testF1: model.testMetrics.f1Score });
+      res.status(201).json(model);
+    },
+  );
+
+  app.post('/api/ml/predict', requireAuth, (req, res) => {
+    const b = req.body ?? {};
+    const sample = {
+      filteredMagnitudeG: Number(b.filteredMagnitudeG ?? 0),
+      peakGyroDps: Number(b.peakGyroDps ?? 0),
+      speedKmh: Number(b.speedKmh ?? 0),
+      accelX: Number(b.accelX ?? b.filteredMagnitudeG ?? 0),
+      accelY: Number(b.accelY ?? 0),
+    };
+    if (Object.values(sample).some((v) => !Number.isFinite(v))) {
+      return res.status(400).json({ error: 'All numeric telemetry features must be finite numbers.' });
+    }
+    res.json(predictWithModel(mlRegistry.getActive(), sample));
+  });
+
+  app.get('/api/ml/hotspots', requireAuth, (_req, res) => {
+    res.json(computeHotspotTrends(store.db.snapshot.incidents));
+  });
+
+  // ===================== ADMIN USER ROLE MANAGEMENT & OPS =====================
+  app.get(
+    '/api/admin/system-health',
+    requireAuth,
+    requireRoles(['Super Administrator'], recordDenied),
+    (_req, res) => {
+      res.json({
+        env: evaluateEnvironment(),
+        store: store.getStats(),
+        rateLimiter: rateLimiter.getStats(),
+        jobQueue: jobQueue.getStats(),
+        mqtt: mqttService.getStatus(),
+        traffic: trafficService.getStatus(),
+        notificationProviders: notifications.getProviderStatuses(),
+        activeMlModel: mlRegistry.getActive().modelVersion,
+      });
+    },
+  );
+
+  app.get(
+    '/api/admin/backup',
+    requireAuth,
+    requireRoles(['Super Administrator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const envelope = store.createBackupEnvelope();
+      appendAudit(actor.displayName, actor.role, actor.uid, 'BACKUP_EXPORTED', 'store', `Exported checksummed backup (${envelope.checksumSha256.slice(0, 12)}).`);
+      res.json(envelope);
+    },
+  );
+
+  app.post(
+    '/api/admin/restore',
+    requireAuth,
+    requireRoles(['Super Administrator'], recordDenied),
+    (req, res) => {
+      const actor = req.actor!;
+      const result = store.restoreFromEnvelope(req.body ?? {});
+      if (!result.ok) {
+        return res.status(400).json({ error: result.error || 'Invalid backup payload.' });
+      }
+      broadcast('state:init', store.db.snapshot);
+      appendAudit(
+        actor.displayName,
+        actor.role,
+        actor.uid,
+        'BACKUP_RESTORED',
+        'store',
+        `Restored verified backup (${result.restoredIncidents ?? 0} incidents).`,
+      );
+      res.json(result);
+    },
+  );
+
   app.get(
     '/api/admin/users',
     requireAuth,

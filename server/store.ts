@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { createSeedSnapshot } from '../src/lib/seedData.ts';
@@ -16,6 +17,13 @@ export interface PersistedDatabase {
   userRoles: Record<string, ServerUserRoleRecord>;
   processedEventIds: string[];
   savedAt: string;
+}
+
+export interface BackupEnvelope {
+  schemaVersion: number;
+  exportedAt: string;
+  checksumSha256: string;
+  data: PersistedDatabase;
 }
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -53,7 +61,7 @@ function buildInitialTelemetry(snapshot: EcosystemSnapshot): Record<string, Sens
 export function createDefaultDb(): PersistedDatabase {
   const snapshot = createSeedSnapshot();
   return {
-    version: 2,
+    version: 3,
     snapshot,
     telemetryHistory: buildInitialTelemetry(snapshot),
     simulationResults: [],
@@ -70,6 +78,10 @@ export function createDefaultDb(): PersistedDatabase {
     processedEventIds: [],
     savedAt: new Date().toISOString(),
   };
+}
+
+function sha256Of(data: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
 export class DurableStore {
@@ -94,12 +106,12 @@ export class DurableStore {
         const parsed = JSON.parse(raw) as Partial<PersistedDatabase>;
         if (parsed && parsed.snapshot && Array.isArray(parsed.snapshot.incidents)) {
           return {
-            version: 2,
+            version: 3,
             snapshot: parsed.snapshot,
             telemetryHistory: parsed.telemetryHistory ?? {},
             simulationResults: Array.isArray(parsed.simulationResults) ? parsed.simulationResults : [],
             userRoles: parsed.userRoles ?? {},
-            processedEventIds: Array.isArray(parsed.processedEventIds) ? parsed.processedEventIds.slice(-500) : [],
+            processedEventIds: Array.isArray(parsed.processedEventIds) ? parsed.processedEventIds.slice(-1000) : [],
             savedAt: parsed.savedAt ?? new Date().toISOString(),
           };
         }
@@ -128,8 +140,88 @@ export class DurableStore {
 
   markEventProcessed(eventId: string): void {
     if (!this.data.processedEventIds.includes(eventId)) {
-      this.data.processedEventIds = [...this.data.processedEventIds, eventId].slice(-500);
+      this.data.processedEventIds = [...this.data.processedEventIds, eventId].slice(-1000);
     }
+  }
+
+  createBackupEnvelope(): BackupEnvelope {
+    return {
+      schemaVersion: this.data.version,
+      exportedAt: new Date().toISOString(),
+      checksumSha256: sha256Of(this.data),
+      data: JSON.parse(JSON.stringify(this.data)) as PersistedDatabase,
+    };
+  }
+
+  restoreFromEnvelope(envelope: Partial<BackupEnvelope>): { ok: boolean; error?: string; restoredIncidents?: number } {
+    if (!envelope || typeof envelope !== 'object' || !envelope.data || typeof envelope.checksumSha256 !== 'string') {
+      return { ok: false, error: 'Backup envelope requires data and checksumSha256.' };
+    }
+    const actualChecksum = sha256Of(envelope.data);
+    if (actualChecksum !== envelope.checksumSha256) {
+      return { ok: false, error: 'Checksum mismatch — backup payload failed integrity verification.' };
+    }
+    const candidate = envelope.data;
+    if (
+      !candidate.snapshot ||
+      !Array.isArray(candidate.snapshot.incidents) ||
+      !Array.isArray(candidate.snapshot.ambulances) ||
+      !Array.isArray(candidate.snapshot.hospitals) ||
+      !Array.isArray(candidate.snapshot.devices)
+    ) {
+      return { ok: false, error: 'Backup data is missing required operational collections.' };
+    }
+
+    // Save safety rollback copy before replacing active store
+    try {
+      if (fs.existsSync(this.filePath)) {
+        fs.copyFileSync(this.filePath, `${this.filePath}.bak`);
+      }
+    } catch {
+      // Non-fatal if pre-restore backup cannot be written
+    }
+
+    this.data = {
+      version: 3,
+      snapshot: candidate.snapshot,
+      telemetryHistory: candidate.telemetryHistory ?? {},
+      simulationResults: Array.isArray(candidate.simulationResults) ? candidate.simulationResults : [],
+      userRoles: candidate.userRoles ?? {},
+      processedEventIds: Array.isArray(candidate.processedEventIds) ? candidate.processedEventIds.slice(-1000) : [],
+      savedAt: new Date().toISOString(),
+    };
+    this.persistNow();
+    return { ok: true, restoredIncidents: this.data.snapshot.incidents.length };
+  }
+
+  getStats() {
+    let sizeBytes = 0;
+    let readable = false;
+    try {
+      if (fs.existsSync(this.filePath)) {
+        sizeBytes = fs.statSync(this.filePath).size;
+        readable = true;
+      }
+    } catch {
+      readable = false;
+    }
+    return {
+      backend: 'Atomic JSON Store (+ Firestore client mirror)',
+      schemaVersion: this.data.version,
+      readable,
+      sizeBytes,
+      savedAt: this.data.savedAt,
+      counts: {
+        incidents: this.data.snapshot.incidents.length,
+        ambulances: this.data.snapshot.ambulances.length,
+        hospitals: this.data.snapshot.hospitals.length,
+        devices: this.data.snapshot.devices.length,
+        closures: (this.data.snapshot.roadClosures ?? []).length,
+        notifications: this.data.snapshot.notifications.length,
+        auditLogs: this.data.snapshot.auditLogs.length,
+        processedEventIds: this.data.processedEventIds.length,
+      },
+    };
   }
 
   schedulePersist(): void {

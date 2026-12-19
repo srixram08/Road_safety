@@ -1,17 +1,50 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download } from 'lucide-react';
+import { BrainCircuit, Download, RefreshCw } from 'lucide-react';
 import { EmergencyMap } from '../components/EmergencyMap.tsx';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
 import { evaluateBaselineAccidentModel } from '../lib/engines.ts';
+import { auth } from '../lib/firebase.ts';
+
+interface MlArtifactView {
+  modelVersion: string;
+  algorithm: string;
+  datasetOrigin: string;
+  datasetChecksum: string;
+  trainedAt: string;
+  hyperparameters: { l2Lambda: number; decisionThreshold: number; epochs: number };
+  splits: { trainCount: number; validationCount: number; testCount: number };
+  featureStats: { names: string[] };
+  weights: number[];
+  testMetrics: {
+    precision: number;
+    recall: number;
+    f1Score: number;
+    accuracy: number;
+    rocAuc: number;
+    confusionMatrix: { truePositive: number; falsePositive: number; trueNegative: number; falseNegative: number };
+  };
+  disclaimer: string;
+}
+
+interface MlPredictionView {
+  modelVersion: string;
+  probability: number;
+  predictedCollision: boolean;
+  decisionThreshold: number;
+  contributions: Array<{ feature: string; rawValue: number; zScore: number; contribution: number }>;
+  disclaimer: string;
+}
 
 const HOURLY_RISK = [
   { hour: '00:00', risk: 38, incidents: 2 },
@@ -34,7 +67,16 @@ const CHART_TOOLTIP_STYLE = {
 };
 
 export function PredictivePage() {
-  const { snapshot } = useEcosystem();
+  const { snapshot, user } = useEcosystem();
+  const isAuthenticatedServer = Boolean(auth.currentUser && user?.authMode === 'firebase');
+  const [activeModel, setActiveModel] = useState<MlArtifactView | null>(null);
+  const [mlError, setMlError] = useState<string | null>(null);
+  const [training, setTraining] = useState(false);
+
+  const [predG, setPredG] = useState(5.4);
+  const [predGyro, setPredGyro] = useState(195);
+  const [predSpeed, setPredSpeed] = useState(66);
+  const [prediction, setPrediction] = useState<MlPredictionView | null>(null);
 
   const modelComparison = useMemo(() => {
     const ruleBased = evaluateBaselineAccidentModel(undefined, {
@@ -44,6 +86,76 @@ export function PredictivePage() {
     const trainableBaseline = evaluateBaselineAccidentModel();
     return [ruleBased, trainableBaseline];
   }, [snapshot.settings.impactThresholdG, snapshot.settings.gyroThresholdDps]);
+
+  const fetchAuthJson = useCallback(async (url: string, init?: RequestInit) => {
+    const token = await auth.currentUser?.getIdToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(url, { ...init, headers });
+  }, []);
+
+  const loadModels = useCallback(async () => {
+    if (!isAuthenticatedServer) return;
+    try {
+      const res = await fetchAuthJson('/api/ml/models');
+      if (res.ok) {
+        const data = (await res.json()) as { active: MlArtifactView };
+        setActiveModel(data.active);
+        setMlError(null);
+      }
+    } catch {
+      setMlError('ML model service unavailable.');
+    }
+  }, [fetchAuthJson, isAuthenticatedServer]);
+
+  useEffect(() => {
+    void loadModels();
+  }, [loadModels]);
+
+  const handleRetrain = async () => {
+    if (!isAuthenticatedServer) return;
+    setTraining(true);
+    try {
+      const res = await fetchAuthJson('/api/ml/train', { method: 'POST' });
+      if (res.ok) {
+        const model = (await res.json()) as MlArtifactView;
+        setActiveModel(model);
+        setMlError(null);
+      } else {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        setMlError(d.error || 'Retraining requires Coordinator or Admin role.');
+      }
+    } finally {
+      setTraining(false);
+    }
+  };
+
+  const handlePredict = async () => {
+    if (!isAuthenticatedServer) return;
+    const res = await fetchAuthJson('/api/ml/predict', {
+      method: 'POST',
+      body: JSON.stringify({
+        filteredMagnitudeG: predG,
+        peakGyroDps: predGyro,
+        speedKmh: predSpeed,
+        accelX: predG * 0.72,
+        accelY: predG * 0.45,
+      }),
+    });
+    if (res.ok) {
+      setPrediction((await res.json()) as MlPredictionView);
+      setMlError(null);
+    }
+  };
+
+  const featureChartData = activeModel
+    ? activeModel.featureStats.names.map((name, i) => ({
+        feature: name,
+        weight: activeModel.weights[i],
+      }))
+    : [];
+
+  const canTrain = user?.role === 'Super Administrator' || user?.role === 'Emergency Coordinator';
 
   const downloadCsv = () => {
     const header = ['Corridor', 'Area', 'RiskScore', 'HistoricalIncidents', 'SimulatedIncidents', 'AvgResponseMin', 'PeakWindow', 'PrimaryFactors'];
@@ -71,7 +183,7 @@ export function PredictivePage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-[#4B5563]">
-          Explainable road-risk scoring combining historical baseline records and simulated incidents. Predictions are labeled separately from historical counts.
+          Explainable road-risk scoring combining historical baseline records, simulated incidents, and a versioned L2 Logistic Regression pipeline.
         </p>
         <button
           onClick={downloadCsv}
@@ -103,6 +215,144 @@ export function PredictivePage() {
           </div>
         </section>
       </div>
+
+      {/* Real Logistic Regression ML Pipeline Panel */}
+      <section className="bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BrainCircuit className="w-4 h-4 text-[#1B6EC2]" />
+            <div>
+              <h2 className="text-sm font-bold text-[#17191D]">Trained ML Pipeline — L2 Logistic Regression</h2>
+              <p className="text-xs text-[#6B7280]">
+                Stratified 60/20/20 train/val/test split · z-score scaling fit strictly on training split · model versioning enabled
+              </p>
+            </div>
+          </div>
+          {isAuthenticatedServer && canTrain && (
+            <button
+              onClick={() => void handleRetrain()}
+              disabled={training}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#1B6EC2] hover:bg-[#155BA3] disabled:opacity-60 text-white rounded-md cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${training ? 'animate-spin' : ''}`} />
+              {training ? 'Training...' : 'Retrain New Version'}
+            </button>
+          )}
+        </div>
+
+        {!isAuthenticatedServer ? (
+          <div className="p-3 bg-[#F9FAFB] border border-[#E5E7EB] rounded text-xs text-[#4B5563]">
+            Sign in with a verified account to inspect active model artifacts, retrain versions, and run explainable predictions against the server ML API.
+          </div>
+        ) : (
+          <>
+            {mlError && <div className="text-xs text-[#E52B32]">{mlError}</div>}
+            {activeModel && (
+              <div className="grid lg:grid-cols-12 gap-5">
+                <div className="lg:col-span-6 space-y-3 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="p-2.5 bg-[#F9FAFB] rounded border border-[#E5E7EB]">
+                      <div className="text-[10px] text-[#6B7280]">Version</div>
+                      <div className="font-mono font-bold text-[#17191D]">{activeModel.modelVersion}</div>
+                    </div>
+                    <div className="p-2.5 bg-[#F9FAFB] rounded border border-[#E5E7EB]">
+                      <div className="text-[10px] text-[#6B7280]">Test F1</div>
+                      <div className="font-mono font-bold text-[#187A50]">{(activeModel.testMetrics.f1Score * 100).toFixed(0)}%</div>
+                    </div>
+                    <div className="p-2.5 bg-[#F9FAFB] rounded border border-[#E5E7EB]">
+                      <div className="text-[10px] text-[#6B7280]">Test ROC-AUC</div>
+                      <div className="font-mono font-bold text-[#1B6EC2]">{activeModel.testMetrics.rocAuc.toFixed(2)}</div>
+                    </div>
+                    <div className="p-2.5 bg-[#F9FAFB] rounded border border-[#E5E7EB]">
+                      <div className="text-[10px] text-[#6B7280]">Splits (Tr/V/Te)</div>
+                      <div className="font-mono font-bold text-[#17191D]">
+                        {activeModel.splits.trainCount}/{activeModel.splits.validationCount}/{activeModel.splits.testCount}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="h-44">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={featureChartData} layout="vertical" margin={{ left: 95 }}>
+                        <CartesianGrid stroke="#E5E7EB" strokeDasharray="3 3" horizontal={false} />
+                        <XAxis type="number" stroke="#6B7280" fontSize={10} />
+                        <YAxis type="category" dataKey="feature" stroke="#4B5563" fontSize={10} width={92} />
+                        <Tooltip contentStyle={CHART_TOOLTIP_STYLE} />
+                        <Bar dataKey="weight" fill="#1B6EC2" radius={[0, 3, 3, 0]} name="Learned Weight" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="text-[11px] text-[#B86E00] bg-[#FFFBEB] border border-[#FDE68A] rounded p-2">
+                    Origin: <strong>{activeModel.datasetOrigin}</strong> (sha256:{activeModel.datasetChecksum}) — {activeModel.disclaimer}
+                  </div>
+                </div>
+
+                <div className="lg:col-span-6 space-y-3 text-xs border-t lg:border-t-0 lg:border-l border-[#E5E7EB] pt-4 lg:pt-0 lg:pl-5">
+                  <div className="font-bold text-[#17191D]">Interactive explainable predictor</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[#6B7280]">Peak G</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={predG}
+                        onChange={(e) => setPredG(Number(e.target.value))}
+                        className="w-full h-8 px-2 bg-[#F4F5F7] border border-[#D1D5DB] rounded font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[#6B7280]">Gyro °/s</span>
+                      <input
+                        type="number"
+                        value={predGyro}
+                        onChange={(e) => setPredGyro(Number(e.target.value))}
+                        className="w-full h-8 px-2 bg-[#F4F5F7] border border-[#D1D5DB] rounded font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[#6B7280]">Speed km/h</span>
+                      <input
+                        type="number"
+                        value={predSpeed}
+                        onChange={(e) => setPredSpeed(Number(e.target.value))}
+                        className="w-full h-8 px-2 bg-[#F4F5F7] border border-[#D1D5DB] rounded font-mono"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    onClick={() => void handlePredict()}
+                    className="h-8 px-3 bg-[#17191D] hover:bg-[#25282D] text-white font-semibold rounded cursor-pointer"
+                  >
+                    Run Prediction
+                  </button>
+                  {prediction && (
+                    <div className="p-3 bg-[#F9FAFB] border border-[#E5E7EB] rounded space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-[#17191D]">
+                          {prediction.predictedCollision ? 'Collision Candidate' : 'Non-Collision / Nominal'}
+                        </span>
+                        <span className={`font-mono font-bold ${prediction.predictedCollision ? 'text-[#E52B32]' : 'text-[#187A50]'}`}>
+                          p = {(prediction.probability * 100).toFixed(1)}% (thr {prediction.decisionThreshold})
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-[11px] font-mono text-[#4B5563]">
+                        {prediction.contributions.slice(0, 4).map((c) => (
+                          <div key={c.feature} className="flex justify-between">
+                            <span>{c.feature} ({c.rawValue})</span>
+                            <span className={c.contribution >= 0 ? 'text-[#E52B32]' : 'text-[#187A50]'}>
+                              {c.contribution >= 0 ? '+' : ''}
+                              {c.contribution.toFixed(2)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
 
       <section className="bg-white border border-[#E5E7EB] rounded-lg overflow-hidden shadow-xs">
         <div className="px-5 py-3.5 border-b border-[#E5E7EB] bg-[#F9FAFB]">

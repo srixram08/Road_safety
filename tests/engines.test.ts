@@ -3,11 +3,15 @@ import { describe, it } from 'node:test';
 import {
   CALIBRATION_SAMPLES,
   assessIncidentPriority,
+  computeHazardAwareLocalRoutes,
+  deriveMissionLifecycle,
   evaluateBaselineAccidentModel,
   evaluateSensorReading,
   optimizeDispatchCombinations,
   rankHospitals,
   runDigitalTwinComparison,
+  validateEventTimestamp,
+  validateGpsCoordinates,
 } from '../src/lib/engines.ts';
 import { createSeedSnapshot } from '../src/lib/seedData.ts';
 
@@ -141,11 +145,15 @@ describe('RapidResQ X Core Engines', () => {
       vehicleCount: 2,
       corridor: 'Avinashi Road',
       witnessNote: 'Rollover with trapped passenger and smoke',
+      incidentType: 'Rollover / Flip',
+      hasPhoto: true,
       verifiedByOperator: true,
     });
     assert.equal(critical.recommendedPriority, 'Critical');
+    assert.equal(critical.modelTier, 'RULE-BASED');
     assert.ok(critical.score >= 76);
     assert.ok(critical.factors.length >= 4);
+    assert.ok(critical.evidenceSummary && critical.evidenceSummary.length > 0);
     assert.equal(critical.uncertaintyLabel, 'Low');
     assert.match(critical.disclaimer, /decision-support/i);
   });
@@ -172,8 +180,13 @@ describe('RapidResQ X Core Engines', () => {
     assert.ok(options.every((o) => o.hospitalId !== hospClosed.id));
     assert.ok(options.every((o) => o.hospitalId !== rejectedId));
 
-    for (let i = 1; i < options.length; i++) {
-      assert.ok(options[i].totalCost >= options[i - 1].totalCost);
+    for (let i = 0; i < options.length; i++) {
+      assert.equal(typeof options[i].trafficPenalty, 'number');
+      assert.equal(typeof options[i].ambulanceDistanceKm, 'number');
+      assert.equal(typeof options[i].hospitalDistanceKm, 'number');
+      assert.equal(typeof options[i].totalDistanceKm, 'number');
+      assert.ok((options[i].totalDistanceKm ?? 0) > 0);
+      if (i > 0) assert.ok(options[i].totalCost >= options[i - 1].totalCost);
     }
 
     const unverifiedPenaltyOpt = options.find((o) => !o.resourcesVerified);
@@ -241,5 +254,177 @@ describe('RapidResQ X Core Engines', () => {
     assert.ok(['Complete', 'Partial', 'Degraded'].includes(result.nearestStrategy.completionStatus ?? ''));
     assert.ok(['Complete', 'Partial', 'Degraded'].includes(result.intelligentStrategy.completionStatus ?? ''));
     assert.ok(result.events.some((e) => e.label.toLowerCase().includes('reject')));
+  });
+
+  it('validates GPS coordinates and rejects null-island, NaN, and out-of-range fixes', () => {
+    assert.equal(validateGpsCoordinates(0, 0).valid, false);
+    assert.equal(validateGpsCoordinates(NaN, 76.9).valid, false);
+    assert.equal(validateGpsCoordinates(91, 76.9).valid, false);
+    assert.equal(validateGpsCoordinates(11.01, -181).valid, false);
+    const ok = validateGpsCoordinates(11.0168123, 76.9685123);
+    assert.equal(ok.valid, true);
+    assert.equal(ok.lat, 11.016812);
+    assert.equal(ok.lng, 76.968512);
+  });
+
+  it('validates event timestamps for missing, valid, future, and stale inputs', () => {
+    assert.equal(validateEventTimestamp(undefined).status, 'server_fallback');
+    assert.equal(validateEventTimestamp('not-a-date').status, 'server_fallback');
+    assert.equal(validateEventTimestamp(new Date().toISOString()).status, 'valid');
+    assert.equal(validateEventTimestamp(new Date(Date.now() + 20 * 60_000).toISOString()).status, 'future_clamped');
+    assert.equal(validateEventTimestamp(new Date(Date.now() - 48 * 3600_000).toISOString()).status, 'stale_warning');
+  });
+
+  it('subtracts IMU calibration offsets cleanly in evaluateSensorReading', () => {
+    const biased = evaluateSensorReading(
+      {
+        deviceId: 'ESP32-CB-01',
+        accelX: 4.8,
+        accelY: 0.5,
+        accelZ: 1.2,
+        gyroX: 12,
+        gyroY: 5,
+        gyroZ: 8,
+        speedKmh: 40,
+        lat: 11.0168,
+        lng: 76.9685,
+        prevMagnitudeG: 4.5,
+      },
+      thresholds,
+    );
+    assert.equal(biased.triggerCandidate, true);
+
+    const calibrated = evaluateSensorReading(
+      {
+        deviceId: 'ESP32-CB-01',
+        accelX: 4.8,
+        accelY: 0.5,
+        accelZ: 1.2,
+        gyroX: 12,
+        gyroY: 5,
+        gyroZ: 8,
+        speedKmh: 40,
+        lat: 11.0168,
+        lng: 76.9685,
+        prevMagnitudeG: 0.1,
+        calibration: {
+          accelOffsetX: 4.7,
+          accelOffsetY: 0.4,
+          accelOffsetZ: 0.2,
+          gyroOffsetX: 10,
+          gyroOffsetY: 4,
+          gyroOffsetZ: 6,
+          calibratedAt: new Date().toISOString(),
+          calibratedBy: 'Test Engineer',
+        },
+        timestamp: '2026-12-01T10:00:00.000Z',
+      },
+      thresholds,
+    );
+    assert.equal(calibrated.triggerCandidate, false);
+    assert.equal(calibrated.telemetry.eventType, 'Nominal');
+    assert.equal(calibrated.telemetry.timestamp, '2026-12-01T10:00:00.000Z');
+  });
+
+  it('ranks hospitals by specialist match, bed readiness, dataOrigin, and excludes rejectedHospitalIds', () => {
+    const snap = createSeedSnapshot();
+    const rejectedId = snap.hospitals[0].id;
+    const specialized = {
+      ...snap.hospitals[1],
+      acceptanceStatus: 'Accepting' as const,
+      edReadiness: 'Ready' as const,
+      resourcesVerified: true,
+      dataOrigin: 'VERIFIED_STAFF' as const,
+      icuBedsAvailable: 5,
+      erBaysAvailable: 4,
+      totalBedsAvailable: 28,
+      specialistsAvailable: ['Trauma Surgeon', 'Neurosurgeon', 'Critical Care'],
+    };
+    const ranked = rankHospitals(
+      { lat: 11.0235, lng: 77.0012, priority: 'Critical' },
+      [snap.hospitals[0], specialized, ...snap.hospitals.slice(2)],
+      1.1,
+      [rejectedId],
+    );
+    const rej = ranked.find((r) => r.hospitalId === rejectedId);
+    assert.equal(rej?.eligible, false);
+    assert.equal(rej?.score, 0);
+    assert.ok(rej?.reasons.some((s) => s.includes('rejected')));
+
+    const spec = ranked.find((r) => r.hospitalId === specialized.id);
+    assert.equal(spec?.eligible, true);
+    assert.equal(spec?.dataOrigin, 'VERIFIED_STAFF');
+    assert.ok((spec?.specialistMatchPct ?? 0) >= 60);
+    assert.ok((spec?.score ?? 0) > 50);
+  });
+
+  it('returns 3 hazard/closure-aware local routes and ranks closure-avoiding bypass first', () => {
+    const from: [number, number] = [11.01, 76.95];
+    const to: [number, number] = [11.03, 77.01];
+    // First compute without closures to locate a point directly on the default fastest route
+    const baseline = computeHazardAwareLocalRoutes(from, to, 1.15, 'Avinashi Road', [], []);
+    assert.equal(baseline.alternatives.length, 3);
+    assert.equal(baseline.alternatives[0].routeRank, 1);
+    assert.equal(baseline.alternatives[2].routeRank, 3);
+
+    const mid = baseline.fastest.coordinates[Math.floor(baseline.fastest.coordinates.length / 2)];
+    const rerouted = computeHazardAwareLocalRoutes(
+      from,
+      to,
+      1.15,
+      'Avinashi Road',
+      [],
+      [
+        {
+          id: 'cls-test-1',
+          label: 'Flyover Block',
+          lat: mid[0],
+          lng: mid[1],
+          radiusMeters: 450,
+          reason: 'Bridge maintenance',
+          active: true,
+          createdAt: new Date().toISOString(),
+          createdBy: 'Tester',
+        },
+      ],
+    );
+    assert.equal(rerouted.alternatives.length, 3);
+    assert.equal(rerouted.fastest.avoidsClosures, true);
+    assert.ok(rerouted.alternatives.some((r) => !r.avoidsClosures));
+    assert.equal(rerouted.fastest.trafficProvider, 'SIMULATED');
+  });
+
+  it('derives all 13 ordered mission lifecycle stages accurately across incident transitions', () => {
+    const snap = createSeedSnapshot();
+    const base = {
+      ...snap.incidents[0],
+      verificationStatus: 'Verified' as const,
+      status: 'En Route' as const,
+      assignedAmbulanceId: 'AMB-01',
+      missionAcceptedAt: '2026-12-01T10:05:00.000Z',
+      missionAcceptedBy: 'Crew Alpha',
+      hospitalNotifiedAt: '2026-12-01T10:06:00.000Z',
+      hospitalResponse: {
+        incidentId: snap.incidents[0].id,
+        hospitalId: snap.hospitals[0].id,
+        status: 'Rejected' as const,
+        note: 'Full ICU',
+        respondedAt: '2026-12-01T10:07:00.000Z',
+        respondedBy: 'ER Desk',
+      },
+    };
+    const stepsRejected = deriveMissionLifecycle(base);
+    assert.equal(stepsRejected.length, 13);
+    assert.equal(stepsRejected[5].state, 'completed'); // Ambulance accepted
+    assert.equal(stepsRejected[5].detail, 'Crew Alpha');
+    assert.equal(stepsRejected[10].state, 'blocked'); // Hospital accepted -> blocked on rejection
+
+    const stepsResolved = deriveMissionLifecycle({
+      ...base,
+      status: 'Resolved',
+      hospitalResponse: { ...base.hospitalResponse, status: 'Accepted' },
+    });
+    assert.equal(stepsResolved[10].state, 'completed');
+    assert.equal(stepsResolved[12].state, 'completed');
   });
 });

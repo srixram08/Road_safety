@@ -1,14 +1,18 @@
 import type {
   Ambulance,
+  DeviceCalibration,
   DigitalTwinScenarioResult,
   DispatchCandidate,
+  HazardZone,
   Hospital,
   HospitalMatchCandidate,
   Incident,
   IncidentPriority,
   JointDispatchOption,
+  MissionLifecycleStep,
   ModelEvaluationResult,
   PriorityAssessment,
+  RoadClosure,
   RouteOption,
   SensorTelemetry,
   SystemSettings,
@@ -109,6 +113,135 @@ export function buildLocalRoutes(
   };
 }
 
+export function validateGpsCoordinates(lat: unknown, lng: unknown): { valid: boolean; lat: number; lng: number; reason?: string } {
+  const latNum = Number(lat);
+  const lngNum = Number(lng);
+  if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+    return { valid: false, lat: NaN, lng: NaN, reason: 'Coordinates must be finite numeric values.' };
+  }
+  if (latNum < -90 || latNum > 90 || lngNum < -180 || lngNum > 180) {
+    return { valid: false, lat: latNum, lng: lngNum, reason: 'Latitude must be [-90, 90] and longitude [-180, 180].' };
+  }
+  if (latNum === 0 && lngNum === 0) {
+    return { valid: false, lat: latNum, lng: lngNum, reason: 'Null-island (0, 0) indicates unacquired GPS fix.' };
+  }
+  return { valid: true, lat: Number(latNum.toFixed(6)), lng: Number(lngNum.toFixed(6)) };
+}
+
+export function validateEventTimestamp(rawTs?: unknown): {
+  iso: string;
+  status: 'valid' | 'server_fallback' | 'stale_warning' | 'future_clamped';
+} {
+  if (typeof rawTs !== 'string' || !rawTs.trim()) {
+    return { iso: new Date().toISOString(), status: 'server_fallback' };
+  }
+  const parsed = Date.parse(rawTs);
+  if (Number.isNaN(parsed)) {
+    return { iso: new Date().toISOString(), status: 'server_fallback' };
+  }
+  const now = Date.now();
+  if (parsed - now > 5 * 60_000) {
+    return { iso: new Date(now).toISOString(), status: 'future_clamped' };
+  }
+  if (now - parsed > 24 * 3600_000) {
+    return { iso: new Date(parsed).toISOString(), status: 'stale_warning' };
+  }
+  return { iso: new Date(parsed).toISOString(), status: 'valid' };
+}
+
+export function evaluateRouteHazardsAndClosures(
+  coordinates: [number, number][],
+  hazards: HazardZone[] = [],
+  closures: RoadClosure[] = [],
+): { hazardsCrossed: number; avoidsClosures: boolean; closurePenaltyMin: number } {
+  const activeHazards = hazards.filter((h) => h.active);
+  const activeClosures = closures.filter((c) => c.active);
+  const hitHazards = new Set<string>();
+  const hitClosures = new Set<string>();
+
+  for (const [lat, lng] of coordinates) {
+    for (const h of activeHazards) {
+      if (haversineKm(lat, lng, h.lat, h.lng) * 1000 <= h.radiusMeters) {
+        hitHazards.add(h.id);
+      }
+    }
+    for (const c of activeClosures) {
+      if (haversineKm(lat, lng, c.lat, c.lng) * 1000 <= c.radiusMeters) {
+        hitClosures.add(c.id);
+      }
+    }
+  }
+
+  return {
+    hazardsCrossed: hitHazards.size,
+    avoidsClosures: hitClosures.size === 0,
+    closurePenaltyMin: hitClosures.size * 12 + hitHazards.size * 2.5,
+  };
+}
+
+export function computeHazardAwareLocalRoutes(
+  from: [number, number],
+  to: [number, number],
+  trafficMultiplier = 1.15,
+  corridorName = 'Primary Urban Corridor',
+  hazards: HazardZone[] = [],
+  closures: RoadClosure[] = [],
+): { fastest: RouteOption; alternative: RouteOption; alternatives: RouteOption[] } {
+  const straightKm = haversineKm(from[0], from[1], to[0], to[1]);
+  const avgSpeedKmh = Math.max(16, 44 / Math.max(0.7, trafficMultiplier));
+  const trafficLabel: RouteOption['trafficStatus'] =
+    trafficMultiplier >= 1.55
+      ? 'Simulated Heavy'
+      : trafficMultiplier >= 1.15
+        ? 'Simulated Moderate'
+        : 'Simulated Light';
+
+  const specs: Array<{ label: RouteOption['label']; bend: number; distFactor: number; extraKm: number; suffix: string }> = [
+    { label: 'Fastest Route', bend: 0.12, distFactor: 1.28, extraKm: 0, suffix: '' },
+    { label: 'Alternative Route', bend: -0.26, distFactor: 1.38, extraKm: 0.45, suffix: ' (West Bypass)' },
+    { label: 'Hazard-Avoidance Bypass', bend: 0.34, distFactor: 1.46, extraKm: 0.65, suffix: ' (East Bypass)' },
+  ];
+
+  const candidates: RouteOption[] = specs.map((spec, idx) => {
+    const distanceKm = round2(Math.max(0.6, straightKm * spec.distFactor + spec.extraKm));
+    const coords = buildCorridorCoordinates(from, to, spec.bend, 20);
+    const hazardEval = evaluateRouteHazardsAndClosures(coords, hazards, closures);
+    const baseEta = (distanceKm / (avgSpeedKmh * (idx === 0 ? 1 : 1.04))) * 60 + 0.6 + idx * 0.4;
+    const adjustedEta = Math.max(2, Math.round(baseEta + hazardEval.closurePenaltyMin));
+    return {
+      id: `rt-local-${idx}-${Date.now().toString(36)}`,
+      label: spec.label,
+      distanceKm,
+      etaMinutes: adjustedEta,
+      trafficStatus: idx === 0 ? trafficLabel : trafficMultiplier >= 1.55 ? 'Simulated Moderate' : 'Simulated Light',
+      coordinates: coords,
+      source: 'Local Corridor Fallback',
+      corridorName: `${corridorName}${spec.suffix}`,
+      hazardsCrossed: hazardEval.hazardsCrossed,
+      avoidsClosures: hazardEval.avoidsClosures,
+      closurePenaltyMin: hazardEval.closurePenaltyMin,
+      trafficProvider: 'SIMULATED',
+    };
+  });
+
+  candidates.sort((a, b) => {
+    if ((a.avoidsClosures ? 0 : 1) !== (b.avoidsClosures ? 0 : 1)) {
+      return a.avoidsClosures ? -1 : 1;
+    }
+    return a.etaMinutes - b.etaMinutes;
+  });
+
+  candidates.forEach((c, idx) => {
+    c.routeRank = idx + 1;
+  });
+
+  return {
+    fastest: candidates[0],
+    alternative: candidates[1],
+    alternatives: candidates,
+  };
+}
+
 export function sampleRoutePosition(coords: [number, number][], progress: number): [number, number] {
   if (!coords.length) return [11.0168, 76.9558];
   const clamped = Math.max(0, Math.min(1, progress));
@@ -140,24 +273,31 @@ export function evaluateSensorReading(
     lng: number;
     prevMagnitudeG?: number;
     manualSos?: boolean;
+    calibration?: DeviceCalibration;
+    timestamp?: string;
   },
   thresholds: { impactThresholdG: number; gyroThresholdDps: number },
 ): { telemetry: SensorTelemetry; triggerCandidate: boolean; reason: string } {
-  const rawMag = Math.sqrt(
-    raw.accelX * raw.accelX + raw.accelY * raw.accelY + (raw.accelZ - 1.0) * (raw.accelZ - 1.0),
-  );
+  const cal = raw.calibration;
+  const ax = raw.accelX - (cal?.accelOffsetX ?? 0);
+  const ay = raw.accelY - (cal?.accelOffsetY ?? 0);
+  const az = raw.accelZ - (cal?.accelOffsetZ ?? 0);
+  const gx = raw.gyroX - (cal?.gyroOffsetX ?? 0);
+  const gy = raw.gyroY - (cal?.gyroOffsetY ?? 0);
+  const gz = raw.gyroZ - (cal?.gyroOffsetZ ?? 0);
+
+  const rawMag = Math.sqrt(ax * ax + ay * ay + (az - 1.0) * (az - 1.0));
   const prevMag = raw.prevMagnitudeG ?? 0.15;
   const filteredMagnitudeG = round2(prevMag * 0.25 + rawMag * 0.75);
-  const peakG = round2(Math.max(Math.abs(raw.accelX), Math.abs(raw.accelY), Math.abs(raw.accelZ - 1.0), rawMag));
-  const peakGyroDps = round2(
-    Math.sqrt(raw.gyroX * raw.gyroX + raw.gyroY * raw.gyroY + raw.gyroZ * raw.gyroZ),
-  );
+  const peakG = round2(Math.max(Math.abs(ax), Math.abs(ay), Math.abs(az - 1.0), rawMag));
+  const peakGyroDps = round2(Math.sqrt(gx * gx + gy * gy + gz * gz));
+  const eventTimestamp = raw.timestamp ?? new Date().toISOString();
 
   if (raw.manualSos) {
     return {
       telemetry: {
         deviceId: raw.deviceId,
-        timestamp: new Date().toISOString(),
+        timestamp: eventTimestamp,
         accelX: round2(raw.accelX),
         accelY: round2(raw.accelY),
         accelZ: round2(raw.accelZ),
@@ -207,14 +347,14 @@ export function evaluateSensorReading(
   return {
     telemetry: {
       deviceId: raw.deviceId,
-      timestamp: new Date().toISOString(),
-      accelX: round2(raw.accelX),
-      accelY: round2(raw.accelY),
-      accelZ: round2(raw.accelZ),
+      timestamp: eventTimestamp,
+      accelX: round2(ax),
+      accelY: round2(ay),
+      accelZ: round2(az),
       peakG,
-      gyroX: round2(raw.gyroX),
-      gyroY: round2(raw.gyroY),
-      gyroZ: round2(raw.gyroZ),
+      gyroX: round2(gx),
+      gyroY: round2(gy),
+      gyroZ: round2(gz),
       peakGyroDps,
       speedKmh: Math.round(raw.speedKmh),
       lat: raw.lat,
@@ -239,6 +379,8 @@ export function assessIncidentPriority(input: {
   vehicleCount: number;
   corridor: string;
   witnessNote?: string;
+  incidentType?: string;
+  hasPhoto?: boolean;
   manualSos?: boolean;
   verifiedByOperator?: boolean;
 }): PriorityAssessment {
@@ -305,8 +447,34 @@ export function assessIncidentPriority(input: {
     total += 8;
   }
 
+  const incType = (input.incidentType ?? '').toLowerCase();
+  if (/fire|smoke|pileup|rollover|multi-vehicle/.test(incType)) {
+    factors.push({
+      label: 'Reported incident category',
+      contribution: 18,
+      evidence: `${input.incidentType} carries elevated severe-injury and secondary-hazard risk.`,
+    });
+    total += 18;
+  } else if (/pedestrian|two-wheeler|head-on/.test(incType)) {
+    factors.push({
+      label: 'Reported incident category',
+      contribution: 12,
+      evidence: `${input.incidentType} involves vulnerable road users.`,
+    });
+    total += 12;
+  }
+
+  if (input.hasPhoto) {
+    factors.push({
+      label: 'Visual evidence attached',
+      contribution: 4,
+      evidence: 'Citizen or field scene photograph uploaded for operator verification.',
+    });
+    total += 4;
+  }
+
   const witness = (input.witnessNote ?? '').toLowerCase();
-  if (/unresponsive|trapped|smoke|fire|rollover|multi|highway|pedestrian|head-on/.test(witness)) {
+  if (/unresponsive|trapped|smoke|fire|rollover|multi|highway|pedestrian|head-on|bleeding|unconscious/.test(witness)) {
     factors.push({
       label: 'Contextual witness report',
       contribution: 16,
@@ -325,12 +493,22 @@ export function assessIncidentPriority(input: {
   if (hasSensor) confidencePct += 18;
   if (input.verifiedByOperator) confidencePct += 14;
   if (hasWitness) confidencePct += 7;
+  if (input.hasPhoto) confidencePct += 4;
   confidencePct = Math.min(96, confidencePct);
 
   const uncertaintyLabel: PriorityAssessment['uncertaintyLabel'] =
     confidencePct >= 82 ? 'Low' : confidencePct >= 66 ? 'Moderate' : 'High';
 
-  const explanation = `Composite score ${score}/100 maps to ${recommendedPriority} priority based on ${
+  const evidenceSources: string[] = [];
+  if (hasSensor) evidenceSources.push('IMU Sensor Telemetry');
+  if (input.manualSos) evidenceSources.push('SOS Signal');
+  if (input.incidentType) evidenceSources.push('Incident Category');
+  if (hasWitness) evidenceSources.push('Witness Report');
+  if (input.hasPhoto) evidenceSources.push('Scene Photo');
+  if (input.corridor) evidenceSources.push('GPS/Corridor Context');
+  if (input.verifiedByOperator) evidenceSources.push('Operator Verified');
+
+  const explanation = `Rule-based composite score ${score}/100 maps to ${recommendedPriority} priority based on ${
     factors
       .slice(0, 3)
       .map((f) => f.label.toLowerCase())
@@ -349,8 +527,10 @@ export function assessIncidentPriority(input: {
     factors,
     explanation,
     disclaimer:
-      'Decision-support recommendation only. Does not diagnose medical injuries or replace professional triage. Authorized coordinators retain final authority.',
+      'RULE-BASED decision-support score only — not a trained ML triage model or medical diagnosis. Authorized coordinators retain final authority.',
     assessedAt: new Date().toISOString(),
+    modelTier: 'RULE-BASED',
+    evidenceSummary: evidenceSources.join(' · '),
   };
 }
 
@@ -429,54 +609,92 @@ export function requiredCapabilitiesForPriority(priority: IncidentPriority): str
   return ['Emergency Dept', 'Urgent Care'];
 }
 
+export function requiredSpecialistsForPriority(priority: IncidentPriority): string[] {
+  if (priority === 'Critical') return ['Neurosurgeon', 'Trauma Surgeon', 'Intensivist'];
+  if (priority === 'High') return ['Trauma Surgeon', 'Orthopedic', 'Emergency Physician'];
+  return ['Emergency Physician'];
+}
+
 export function rankHospitals(
   incident: Pick<Incident, 'lat' | 'lng' | 'priority'>,
   hospitals: Hospital[],
   trafficMultiplier = 1.15,
+  rejectedHospitalIds: string[] = [],
 ): HospitalMatchCandidate[] {
   const reqCaps = requiredCapabilitiesForPriority(incident.priority);
+  const reqSpecs = requiredSpecialistsForPriority(incident.priority);
+  const rejectedSet = new Set(rejectedHospitalIds);
 
   return hospitals
     .map((hosp) => {
       const distKm = round2(Math.max(0.6, haversineKm(incident.lat, incident.lng, hosp.lat, hosp.lng) * 1.25));
       const etaMin = Math.max(3, Math.round((distKm / Math.max(18, 42 / trafficMultiplier)) * 60 + 0.5));
-      const capHits = reqCaps.filter((c) => hosp.capabilities.some((hc) => hc.toLowerCase().includes(c.toLowerCase()) || c.toLowerCase().includes(hc.toLowerCase()))).length;
+      const capHits = reqCaps.filter((c) =>
+        hosp.capabilities.some((hc) => hc.toLowerCase().includes(c.toLowerCase()) || c.toLowerCase().includes(hc.toLowerCase())),
+      ).length;
       const capabilityMatchPct = Math.round((capHits / reqCaps.length) * 100);
 
-      let score = 0;
+      const specs = hosp.specialistsAvailable ?? [];
+      const specHits = specs.length
+        ? reqSpecs.filter((s) => specs.some((hs) => hs.toLowerCase().includes(s.toLowerCase()) || s.toLowerCase().includes(hs.toLowerCase()))).length
+        : 0;
+      const specialistMatchPct = specs.length ? Math.round((specHits / reqSpecs.length) * 100) : 50;
+
+      const isRejected = rejectedSet.has(hosp.id);
+      const isClosed = hosp.acceptanceStatus === 'Closed';
+      const noCriticalIcu =
+        incident.priority === 'Critical' && hosp.resourcesVerified && hosp.icuBedsAvailable === 0;
+      const eligible = !isClosed && !isRejected;
+
       const etaPts = Math.max(10, 100 - (etaMin - 3) * 4.5);
       const acceptPts = hosp.acceptanceStatus === 'Accepting' ? 100 : hosp.acceptanceStatus === 'Conditional' ? 58 : 0;
-      const verifiedPts = hosp.resourcesVerified
-        ? hosp.edReadiness === 'Ready'
-          ? 100
-          : hosp.edReadiness === 'Busy'
-            ? 62
-            : 20
-        : 38;
+      const bedCapacityPts = hosp.resourcesVerified
+        ? Math.min(
+            100,
+            Math.round(((hosp.erBaysAvailable ?? 0) * 14) + ((hosp.icuBedsAvailable ?? 0) * 18) + (hosp.totalBedsAvailable ? Math.min(30, hosp.totalBedsAvailable * 2) : 0)),
+          )
+        : 32;
+      const edPts = hosp.edReadiness === 'Ready' ? 100 : hosp.edReadiness === 'Busy' ? 60 : 18;
+      const readinessPts = Math.round(edPts * 0.55 + bedCapacityPts * 0.45);
 
-      score =
-        hosp.acceptanceStatus === 'Closed'
-          ? 0
-          : Math.round(etaPts * 0.32 + capabilityMatchPct * 0.34 + acceptPts * 0.16 + verifiedPts * 0.18);
+      const score = !eligible
+        ? 0
+        : Math.max(
+            5,
+            Math.round(
+              etaPts * 0.28 +
+                capabilityMatchPct * 0.26 +
+                specialistMatchPct * 0.12 +
+                acceptPts * 0.14 +
+                readinessPts * 0.20 -
+                (noCriticalIcu ? 18 : 0),
+            ),
+          );
+
+      const dataOrigin: Hospital['dataOrigin'] =
+        hosp.dataOrigin ?? (hosp.resourcesVerified ? 'VERIFIED_STAFF' : 'SIMULATED');
 
       const reasons: string[] = [
         `${distKm.toFixed(1)} km · est. ${etaMin} min transport from incident scene.`,
         `Capability match: ${capHits}/${reqCaps.length} (${capabilityMatchPct}%) for ${incident.priority} incidents.`,
       ];
 
-      if (hosp.resourcesVerified) {
-        reasons.push(
-          `Verified ED readiness (${hosp.edReadiness}): ${hosp.erBaysAvailable ?? '?'} ER bays, ${hosp.icuBedsAvailable ?? '?'} ICU beds.`,
-        );
-      } else {
-        reasons.push(
-          'Bed availability UNVERIFIED — request live confirmation before committing critical transport.',
-        );
+      if (specs.length) {
+        reasons.push(`Specialists on call: ${specs.join(', ')} (${specialistMatchPct}% match).`);
       }
 
-      if (hosp.acceptanceStatus !== 'Accepting') {
-        reasons.push(`Current acceptance status: ${hosp.acceptanceStatus}.`);
+      if (hosp.resourcesVerified) {
+        reasons.push(
+          `${dataOrigin === 'VERIFIED_STAFF' ? 'Staff-verified' : 'Verified'} ED readiness (${hosp.edReadiness}): ${hosp.erBaysAvailable ?? '?'} ER bays, ${hosp.icuBedsAvailable ?? '?'} ICU beds${hosp.totalBedsAvailable !== null && hosp.totalBedsAvailable !== undefined ? `, ${hosp.totalBedsAvailable} total beds` : ''}.`,
+        );
+      } else {
+        reasons.push('Bed availability UNVERIFIED (simulated record) — request live confirmation before committing critical transport.');
       }
+
+      if (isRejected) reasons.push('EXCLUDED — hospital rejected this incident.');
+      if (isClosed) reasons.push('EXCLUDED — hospital is currently Closed.');
+      else if (hosp.acceptanceStatus !== 'Accepting') reasons.push(`Current acceptance status: ${hosp.acceptanceStatus}.`);
+      if (noCriticalIcu) reasons.push('CRITICAL PENALTY — 0 verified ICU beds available.');
 
       return {
         hospitalId: hosp.id,
@@ -485,12 +703,22 @@ export function rankHospitals(
         distanceKm: distKm,
         etaMinutes: etaMin,
         capabilityMatchPct,
+        specialistMatchPct,
+        edReadiness: hosp.edReadiness,
+        icuBedsAvailable: hosp.icuBedsAvailable,
+        erBaysAvailable: hosp.erBaysAvailable,
+        totalBedsAvailable: hosp.totalBedsAvailable ?? null,
         resourcesVerified: hosp.resourcesVerified,
+        dataOrigin,
         acceptanceStatus: hosp.acceptanceStatus,
+        eligible,
         reasons,
       };
     })
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => {
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      return b.score - a.score;
+    });
 }
 
 /**
@@ -553,15 +781,17 @@ export function optimizeDispatchCombinations(
         resourceConstraintPenalty += 10;
       }
 
+      const trafficPenalty = round2(Math.max(0, (settings.trafficMultiplier - 1) * 4.5));
       const totalCost = round2(
-        ambTravelMin + hospTravelMin + suitabilityPenalty + resourceConstraintPenalty,
+        ambTravelMin + hospTravelMin + trafficPenalty + suitabilityPenalty + resourceConstraintPenalty,
       );
       const normalizedScore = Math.max(10, Math.min(99, Math.round(115 - totalCost * 2.1)));
 
       const reasons: string[] = [
-        `${ambTravelMin}m amb + ${hospTravelMin}m hosp travel`,
+        `${ambTravelMin}m amb (${ambDistKm}km) + ${hospTravelMin}m hosp (${hospDistKm}km)`,
         `${suitabilityPct}% combined suitability`,
       ];
+      if (trafficPenalty > 0) reasons.push(`traffic +${trafficPenalty}`);
       if (!hosp.resourcesVerified) reasons.push('bed capacity unverified (+6.5 penalty)');
       else if (hosp.edReadiness === 'Busy') reasons.push('ED busy (+2.8 penalty)');
       if (hosp.acceptanceStatus === 'Conditional') reasons.push('conditional acceptance');
@@ -574,8 +804,12 @@ export function optimizeDispatchCombinations(
         hospitalId: hosp.id,
         hospitalName: hosp.shortName,
         routeLabel: incident.corridor || 'Optimal Urban Corridor',
+        ambulanceDistanceKm: ambDistKm,
+        hospitalDistanceKm: hospDistKm,
+        totalDistanceKm: round2(ambDistKm + hospDistKm),
         ambulanceTravelMin: ambTravelMin,
         hospitalTravelMin: hospTravelMin,
+        trafficPenalty,
         suitabilityPct,
         suitabilityPenalty,
         resourceConstraintPenalty: round2(resourceConstraintPenalty),
@@ -591,6 +825,139 @@ export function optimizeDispatchCombinations(
 
   return options.sort((a, b) => a.totalCost - b.totalCost);
 }
+
+export const ESP32_INTEGRATION_CONTRACT = {
+  protocolVersion: '1.0',
+  hardwareSupported: ['ESP32-WROOM / ESP32-S3', 'MPU6050 (6-axis IMU)', 'NEO-6M / NEO-M8N GPS', 'SIM800L / SIM7600 GSM/4G', 'Push-button SOS & Cancel', 'Optional ESP32-CAM'],
+  httpsEndpoints: {
+    registerDevice: { method: 'POST', path: '/api/sensors/devices', auth: 'Bearer <Firebase ID Token>' },
+    telemetry: { method: 'POST', path: '/api/sensors/telemetry', auth: 'x-device-key header OR Bearer <Firebase ID Token>' },
+    heartbeat: { method: 'POST', path: '/api/sensors/heartbeat', auth: 'x-device-key header OR Bearer <Firebase ID Token>' },
+  },
+  mqttTopics: {
+    telemetry: 'rapidresqx/devices/{device_id}/telemetry',
+    events: 'rapidresqx/devices/{device_id}/events',
+    status: 'rapidresqx/devices/{device_id}/status',
+  },
+  timestampFormat: 'ISO-8601 UTC (e.g. 2026-12-19T02:20:00.000Z). Server timestamps applied if omitted.',
+  deduplication: 'Include unique eventId (UUID or monotonic counter). Duplicate eventIds are dropped and acknowledged with duplicateDropped: true.',
+  sampleTelemetryPayload: {
+    deviceId: 'ESP32-CB-01',
+    eventId: 'evt-esp01-00042',
+    timestamp: '2026-12-19T02:20:00.000Z',
+    accelX: -6.8,
+    accelY: 1.2,
+    accelZ: 1.3,
+    gyroX: 84.5,
+    gyroY: 132.1,
+    gyroZ: 41.0,
+    speedKmh: 62,
+    lat: 11.0168,
+    lng: 76.9685,
+    manualSos: false,
+    batteryPct: 87,
+    gsmSignalPct: 74,
+    gpsFix: true,
+  },
+  sampleAckResponse: {
+    ok: true,
+    ackId: 'ack-m1a2b3c4',
+    serverTime: '2026-12-19T02:20:00.412Z',
+    duplicateDropped: false,
+    triggerCandidate: true,
+  },
+  errorCodes: {
+    400: 'Invalid payload, GPS fix (0,0), or out-of-range coordinates',
+    401: 'Missing or invalid x-device-key / Firebase token',
+    409: 'Concurrent dispatch conflict or unavailable resource',
+    429: 'Rate limit exceeded',
+  },
+};
+
+export function deriveMissionLifecycle(incident: Incident): MissionLifecycleStep[] {
+  const statusOrder: Record<Incident['status'], number> = {
+    Detected: 1,
+    'Pending Verification': 1,
+    Confirmed: 3,
+    Dispatched: 5,
+    'En Route': 7,
+    'At Incident': 8,
+    'Transporting Patient': 9,
+    'At Hospital': 12,
+    Resolved: 13,
+    'False Alarm': -1,
+  };
+  const progress = statusOrder[incident.status];
+  const isFalseAlarm = incident.status === 'False Alarm';
+  const verified = incident.verificationStatus === 'Verified';
+  const hasAmb = Boolean(incident.assignedAmbulanceId);
+  const ambAccepted = Boolean(incident.missionAcceptedAt) || progress >= 7;
+  const hospNotified = Boolean(incident.hospitalNotifiedAt || incident.hospitalResponse) || progress >= 10;
+  const hospAccepted = incident.hospitalResponse?.status === 'Accepted';
+  const hospRejected = incident.hospitalResponse?.status === 'Rejected';
+
+  const make = (
+    stepNumber: number,
+    key: string,
+    label: string,
+    done: boolean,
+    active: boolean,
+    blocked = false,
+    detail?: string,
+  ): MissionLifecycleStep => ({
+    stepNumber,
+    key,
+    label,
+    state: blocked ? 'blocked' : done ? 'completed' : active ? 'active' : 'pending',
+    detail,
+  });
+
+  return [
+    make(1, 'detected', 'Incident detected', true, false, false, incident.source),
+    make(2, 'verified', 'Incident verified', verified, !verified && !isFalseAlarm, isFalseAlarm, incident.verificationStatus),
+    make(3, 'priority', 'Priority assigned', verified, false, false, incident.priority),
+    make(4, 'recommended', 'Ambulance recommended', verified, false, false, incident.assessment.recommendedPriority),
+    make(5, 'approved', 'Dispatch approved', hasAmb, verified && !hasAmb && !isFalseAlarm, false),
+    make(6, 'accepted', 'Ambulance accepted', ambAccepted, hasAmb && !ambAccepted, false, incident.missionAcceptedBy),
+    make(7, 'en_route', 'Ambulance en route', progress >= 7, incident.status === 'En Route', false),
+    make(8, 'at_scene', 'Reached accident', progress >= 8, incident.status === 'At Incident', false),
+    make(9, 'transport', 'Patient transport', progress >= 9, incident.status === 'Transporting Patient', false),
+    make(10, 'hosp_notified', 'Hospital notified', hospNotified, progress >= 9 && !hospNotified, false),
+    make(11, 'hosp_accepted', 'Hospital accepted', hospAccepted, hospNotified && !hospAccepted && !hospRejected, hospRejected, incident.hospitalResponse?.status),
+    make(12, 'at_hospital', 'Reached hospital', progress >= 12, incident.status === 'At Hospital', false),
+    make(13, 'completed', 'Incident completed', incident.status === 'Resolved', false, isFalseAlarm, incident.status),
+  ];
+}
+
+export const ESP32_HARDWARE_GUIDE = {
+  version: '2.0',
+  wiring: [
+    { module: 'MPU6050 (IMU 6-axis)', bus: 'I2C', pins: 'VCC→3.3V, GND→GND, SDA→GPIO21, SCL→GPIO22', notes: 'Addr 0x68 (AD0=GND). Sample @ 50Hz with low-pass filter.' },
+    { module: 'NEO-6M / NEO-M8N GPS', bus: 'UART2', pins: 'VCC→3.3V/5V, GND→GND, TX→GPIO16 (RX2), RX→GPIO17 (TX2)', notes: '9600 baud NMEA. Validate fix before sending (reject 0,0).' },
+    { module: 'SIM800L / SIM7600 4G', bus: 'UART1', pins: 'TX→GPIO26, RX→GPIO27, RST→GPIO25, PWR→Buck 4.0V 2A', notes: 'Dedicated 2A supply required; do not power from ESP32 3.3V rail.' },
+    { module: 'Manual SOS Button', bus: 'GPIO', pins: 'Button→GPIO32 & GND (INPUT_PULLUP)', notes: '200 ms debounce; sets manualSos: true in telemetry payload.' },
+    { module: 'Cancel False-Alarm Button', bus: 'GPIO', pins: 'Button→GPIO33 & GND (INPUT_PULLUP)', notes: 'Cancels local 15 s buzzer countdown before server transmission.' },
+    { module: 'Piezo Buzzer / Status LED', bus: 'GPIO', pins: 'Buzzer→GPIO18, LED→GPIO2', notes: 'Local audio-visual feedback during countdown & offline buffering.' },
+  ],
+  firmwareConfig: {
+    HTTPS_TELEMETRY_URL: 'https://<your-host>/api/sensors/telemetry',
+    HTTPS_HEARTBEAT_URL: 'https://<your-host>/api/sensors/heartbeat',
+    DEVICE_KEY_HEADER: 'x-device-key: <DEVICE_INGEST_KEY>',
+    MQTT_TOPICS: ESP32_INTEGRATION_CONTRACT.mqttTopics,
+    HEARTBEAT_INTERVAL_SEC: 30,
+    DISCONNECT_TIMEOUT_SEC: 90,
+    OFFLINE_QUEUE_STORAGE: 'LittleFS ring buffer (/queue.jsonl, max 200 events) with exponential backoff (5s→10s→30s→60s) and unique eventId deduplication.',
+  },
+  calibrationSteps: [
+    'Place vehicle unit on a flat, stationary surface.',
+    'Average 200 resting MPU6050 readings for accelX/Y/Z (expect Z≈1.0g) and gyroX/Y/Z (expect 0°/s).',
+    'POST offsets to /api/sensors/devices/:id/calibrate (or apply locally before POST /api/sensors/telemetry).',
+  ],
+  mqttContract: ESP32_INTEGRATION_CONTRACT.mqttTopics,
+  httpsContract: ESP32_INTEGRATION_CONTRACT.httpsEndpoints,
+  samplePayload: ESP32_INTEGRATION_CONTRACT.sampleTelemetryPayload,
+  sampleAck: ESP32_INTEGRATION_CONTRACT.sampleAckResponse,
+};
 
 /**
  * Modular labeled calibration evaluator for the baseline accident detector.

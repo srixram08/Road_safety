@@ -9,11 +9,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertOctagon, RefreshCw, ShieldCheck, Wifi, WifiOff, X } from 'lucide-react';
+import { Activity, AlertOctagon, RefreshCw, ShieldCheck, Wifi, WifiOff, X } from 'lucide-react';
 import { useEcosystem } from '../context/EcosystemContext.tsx';
+import { ESP32_HARDWARE_GUIDE, ESP32_INTEGRATION_CONTRACT } from '../lib/engines.ts';
 import { COIMBATORE_CORRIDORS } from '../lib/seedData.ts';
 import type { SensorTelemetry } from '../types/ecosystem.ts';
-import { formatTimeShort } from '../components/StatusText.tsx';
+import { DataSourceTag, formatTimeShort } from '../components/StatusText.tsx';
 
 interface PendingAlert {
   deviceId: string;
@@ -47,6 +48,8 @@ export function DetectionPage() {
     offlineQueue,
     mqttStatus,
     sendTelemetry,
+    sendDeviceHeartbeat,
+    calibrateDevice,
     createIncident,
     syncOfflineQueue,
     clearDeliveredQueue,
@@ -63,7 +66,10 @@ export function DetectionPage() {
   const [localSamples, setLocalSamples] = useState<SensorTelemetry[]>([]);
   const [pendingAlert, setPendingAlert] = useState<PendingAlert | null>(null);
   const [lastEvalMsg, setLastEvalMsg] = useState('Edge filter active — awaiting telemetry sample.');
+  const [lastAck, setLastAck] = useState<{ kind: 'telemetry' | 'heartbeat'; ackId?: string; duplicateDropped?: boolean } | null>(null);
+  const [heartbeatBusy, setHeartbeatBusy] = useState(false);
 
+  const selectedDevice = snapshot.devices.find((d) => d.id === deviceId) ?? snapshot.devices[0];
   const corridor = COIMBATORE_CORRIDORS[corridorIdx] ?? COIMBATORE_CORRIDORS[0];
   const samples = (telemetryByDevice[deviceId] ?? localSamples).slice(-18);
 
@@ -127,6 +133,7 @@ export function DetectionPage() {
     if (res) {
       setLocalSamples((prev) => [...prev, res.telemetry].slice(-18));
       setLastEvalMsg(res.reason);
+      setLastAck({ kind: 'telemetry', ackId: res.ackId, duplicateDropped: res.duplicateDropped });
 
       if (res.triggerCandidate) {
         setPendingAlert({
@@ -145,6 +152,23 @@ export function DetectionPage() {
           secondsLeft: snapshot.settings.verificationCountdownSec,
         });
       }
+    }
+  };
+
+  const triggerHeartbeat = async () => {
+    setHeartbeatBusy(true);
+    try {
+      const ack = await sendDeviceHeartbeat(deviceId, {
+        batteryPct: 86,
+        gsmSignalPct: 74,
+        gpsFix: true,
+      });
+      if (ack) {
+        setLastAck({ kind: 'heartbeat', ackId: ack.ackId, duplicateDropped: false });
+        setLastEvalMsg(`Device heartbeat recorded for ${deviceId} (${ack.status}).`);
+      }
+    } finally {
+      setHeartbeatBusy(false);
     }
   };
 
@@ -271,10 +295,29 @@ export function DetectionPage() {
       <div className="grid lg:grid-cols-12 gap-5">
         <section className="lg:col-span-5 bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs">
           <div className="space-y-1">
-            <h2 className="text-sm font-bold text-[#17191D]">
-              {mode === 'Simulation' ? 'ESP32 + MPU6050 simulator' : 'Hardware telemetry endpoint'}
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-[#17191D]">
+                {mode === 'Simulation' ? 'ESP32 + MPU6050 simulator' : 'Hardware telemetry endpoint'}
+              </h2>
+              <DataSourceTag
+                label={
+                  mode === 'Simulation'
+                    ? 'SIMULATED'
+                    : mqttStatus.connected
+                      ? 'LIVE'
+                      : mqttStatus.configured
+                        ? 'OFFLINE'
+                        : 'UNAVAILABLE'
+                }
+              />
+            </div>
             <p className="text-xs text-[#4B5563]">{lastEvalMsg}</p>
+            {lastAck?.ackId && (
+              <p className="font-mono text-[11px] text-[#1B6EC2] tabular-nums">
+                Last {lastAck.kind} ack: {lastAck.ackId}
+                {lastAck.duplicateDropped ? ' · duplicate dropped' : ''}
+              </p>
+            )}
           </div>
 
           {mode === 'Hardware' ? (
@@ -282,8 +325,13 @@ export function DetectionPage() {
               <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[#4B5563] font-medium">MQTT Broker Status</span>
-                  <span className={mqttStatus.connected ? 'text-[#187A50] font-semibold' : 'text-[#B86E00] font-semibold'}>
-                    {mqttStatus.connected ? 'Connected' : mqttStatus.configured ? 'Disconnected' : 'Not Configured'}
+                  <span className="flex items-center gap-2">
+                    <DataSourceTag
+                      label={mqttStatus.connected ? 'LIVE' : mqttStatus.configured ? 'OFFLINE' : 'UNAVAILABLE'}
+                    />
+                    <span className={mqttStatus.connected ? 'text-[#187A50] font-semibold' : 'text-[#B86E00] font-semibold'}>
+                      {mqttStatus.connected ? 'Connected' : mqttStatus.configured ? 'Disconnected' : 'Not Configured'}
+                    </span>
                   </span>
                 </div>
                 <div className="font-mono text-[11px] text-[#17191D] truncate">{mqttStatus.brokerLabel}</div>
@@ -292,11 +340,80 @@ export function DetectionPage() {
                   <span className="font-mono tabular-nums font-semibold text-[#17191D]">{mqttStatus.duplicatesDropped}</span>
                 </div>
               </div>
+
+              {selectedDevice && (
+                <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#17191D]">
+                      {selectedDevice.id} health ·{' '}
+                      <span className={selectedDevice.status === 'Offline' ? 'text-[#E52B32]' : 'text-[#187A50]'}>
+                        {selectedDevice.status}
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() =>
+                          void calibrateDevice(selectedDevice.id, {
+                            accelOffsetX: 0.04,
+                            accelOffsetY: -0.02,
+                            accelOffsetZ: 0.01,
+                            gyroOffsetX: 0.6,
+                            gyroOffsetY: -0.4,
+                            gyroOffsetZ: 0.2,
+                          })
+                        }
+                        className="px-2 py-1 text-[11px] font-semibold bg-white border border-[#D1D5DB] hover:border-[#17191D] text-[#17191D] rounded cursor-pointer"
+                      >
+                        Calibrate IMU
+                      </button>
+                      <button
+                        disabled={heartbeatBusy}
+                        onClick={() => void triggerHeartbeat()}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-white border border-[#D1D5DB] hover:border-[#17191D] text-[#17191D] rounded cursor-pointer disabled:opacity-50"
+                      >
+                        <Activity className="w-3 h-3" /> {heartbeatBusy ? 'Sending...' : 'Send Heartbeat'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div>
+                      <div className="text-[#6B7280]">Battery</div>
+                      <div className="font-mono font-semibold text-[#17191D] tabular-nums">
+                        {selectedDevice.batteryPct !== null ? `${selectedDevice.batteryPct}%` : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#6B7280]">GSM Signal</div>
+                      <div className="font-mono font-semibold text-[#17191D] tabular-nums">
+                        {selectedDevice.gsmSignalPct !== undefined && selectedDevice.gsmSignalPct !== null ? `${selectedDevice.gsmSignalPct}%` : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#6B7280]">GPS Fix</div>
+                      <div className="font-semibold text-[#17191D]">
+                        {selectedDevice.gpsFix === undefined || selectedDevice.gpsFix === null ? '—' : selectedDevice.gpsFix ? 'Locked' : 'No Fix'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[#6B7280]">Heartbeats</div>
+                      <div className="font-mono font-semibold text-[#17191D] tabular-nums">
+                        {selectedDevice.heartbeatCount ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                  {selectedDevice.calibration && (
+                    <div className="text-[10px] font-mono text-[#187A50]">
+                      Calibrated @ {formatTimeShort(selectedDevice.calibration.calibratedAt)} (Ax {selectedDevice.calibration.accelOffsetX}, Ay {selectedDevice.calibration.accelOffsetY}, Gz {selectedDevice.calibration.gyroOffsetZ})
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="p-3 rounded-md bg-[#17191D] font-mono text-[11px] text-[#F4F5F7] overflow-x-auto whitespace-pre">
-                {`POST /api/sensors/telemetry\nTopics:\n  rapidresqx/devices/{device_id}/telemetry\n  rapidresqx/devices/{device_id}/events\n  rapidresqx/devices/{device_id}/status`}
+                {`POST ${ESP32_INTEGRATION_CONTRACT.httpsEndpoints.telemetry.path}\nPOST ${ESP32_INTEGRATION_CONTRACT.httpsEndpoints.heartbeat.path}\nTopics:\n  ${ESP32_INTEGRATION_CONTRACT.mqttTopics.telemetry}\n  ${ESP32_INTEGRATION_CONTRACT.mqttTopics.events}\n  ${ESP32_INTEGRATION_CONTRACT.mqttTopics.status}`}
               </div>
               <p className="text-[#4B5563] leading-relaxed">
-                HTTPS ingestion accepts a verified Firebase token or configured <span className="font-mono text-[#17191D]">x-device-key</span>. MQTT stays accurately labeled disconnected unless <span className="font-mono text-[#17191D]">MQTT_BROKER_URL</span> connects live.
+                HTTPS ingestion accepts a verified Firebase token or configured <span className="font-mono text-[#17191D]">x-device-key</span>. MQTT stays accurately labeled unavailable unless <span className="font-mono text-[#17191D]">MQTT_BROKER_URL</span> connects live.
               </p>
             </div>
           ) : (
@@ -393,6 +510,14 @@ export function DetectionPage() {
                 >
                   Simulate Rollover / High Angular Velocity
                 </button>
+                <button
+                  disabled={heartbeatBusy}
+                  onClick={() => void triggerHeartbeat()}
+                  className="col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#F4F5F7] border border-[#D1D5DB] text-[#17191D] hover:bg-[#E5E7EB]/70 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <Activity className="w-3.5 h-3.5 text-[#1B6EC2]" />
+                  {heartbeatBusy ? 'Sending Heartbeat...' : 'Send Device Heartbeat (Ack Check)'}
+                </button>
               </div>
             </div>
           )}
@@ -424,6 +549,114 @@ export function DetectionPage() {
           </div>
         </section>
       </div>
+
+      {/* ESP32 Integration Contract Panel (Hardware Mode) */}
+      {mode === 'Hardware' && (
+        <section className="bg-white border border-[#E5E7EB] rounded-lg p-5 space-y-4 shadow-xs text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-bold text-[#17191D]">
+                  ESP32 Hardware Integration Contract (v{ESP32_INTEGRATION_CONTRACT.protocolVersion})
+                </h2>
+                <DataSourceTag label="LIVE" />
+              </div>
+              <p className="text-xs text-[#6B7280] mt-0.5">
+                Supported hardware: {ESP32_INTEGRATION_CONTRACT.hardwareSupported.join(' · ')}
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[#4B5563]">GET /api/sensors/contract</span>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <div className="font-semibold text-[#17191D]">HTTPS Endpoints &amp; Authentication</div>
+              <div className="divide-y divide-[#E5E7EB] border border-[#E5E7EB] rounded-md bg-[#F9FAFB]">
+                {Object.entries(ESP32_INTEGRATION_CONTRACT.httpsEndpoints).map(([name, ep]) => (
+                  <div key={name} className="px-3 py-2 space-y-0.5">
+                    <div className="font-mono font-semibold text-[#17191D]">
+                      <span className="text-[#1B6EC2]">{ep.method}</span> {ep.path}
+                    </div>
+                    <div className="text-[11px] text-[#6B7280]">Auth: {ep.auth}</div>
+                  </div>
+                ))}
+              </div>
+              <div className="p-3 rounded-md bg-[#F9FAFB] border border-[#E5E7EB] space-y-1 text-[11px] text-[#4B5563]">
+                <div><span className="font-semibold text-[#17191D]">Timestamps:</span> {ESP32_INTEGRATION_CONTRACT.timestampFormat}</div>
+                <div><span className="font-semibold text-[#17191D]">Deduplication:</span> {ESP32_INTEGRATION_CONTRACT.deduplication}</div>
+              </div>
+              <div className="divide-y divide-[#E5E7EB] border border-[#E5E7EB] rounded-md bg-[#F9FAFB]">
+                {Object.entries(ESP32_INTEGRATION_CONTRACT.errorCodes).map(([code, msg]) => (
+                  <div key={code} className="px-3 py-1.5 flex items-center gap-3 text-[11px]">
+                    <span className="font-mono font-bold text-[#E52B32] tabular-nums">{code}</span>
+                    <span className="text-[#4B5563]">{msg}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="font-semibold text-[#17191D]">Sample Telemetry Payload (JSON)</div>
+              <pre className="p-3 rounded-md bg-[#17191D] font-mono text-[11px] text-[#F4F5F7] overflow-x-auto max-h-52">
+                {JSON.stringify(ESP32_INTEGRATION_CONTRACT.sampleTelemetryPayload, null, 2)}
+              </pre>
+              <div className="font-semibold text-[#17191D] pt-1">Sample Server Acknowledgment</div>
+              <pre className="p-3 rounded-md bg-[#17191D] font-mono text-[11px] text-[#A7F3D0] overflow-x-auto">
+                {JSON.stringify(ESP32_INTEGRATION_CONTRACT.sampleAckResponse, null, 2)}
+              </pre>
+            </div>
+          </div>
+
+          {/* Complete Wiring & Firmware Guide */}
+          <div className="pt-4 border-t border-[#E5E7EB] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-[#17191D]">
+                Hardware Wiring &amp; Firmware Guide (v{ESP32_HARDWARE_GUIDE.version})
+              </h3>
+              <span className="font-mono text-[11px] text-[#6B7280]">GET /api/sensors/hardware-guide</span>
+            </div>
+            <div className="overflow-x-auto border border-[#E5E7EB] rounded-md">
+              <table className="w-full text-[11px]">
+                <thead>
+                  <tr className="bg-[#F9FAFB] border-b border-[#E5E7EB] text-left text-[#6B7280]">
+                    <th className="px-3 py-2 font-semibold">Module</th>
+                    <th className="px-3 py-2 font-semibold">Bus</th>
+                    <th className="px-3 py-2 font-semibold">Pin Wiring</th>
+                    <th className="px-3 py-2 font-semibold">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E5E7EB]">
+                  {ESP32_HARDWARE_GUIDE.wiring.map((w) => (
+                    <tr key={w.module}>
+                      <td className="px-3 py-2 font-semibold text-[#17191D] whitespace-nowrap">{w.module}</td>
+                      <td className="px-3 py-2 font-mono text-[#1B6EC2] whitespace-nowrap">{w.bus}</td>
+                      <td className="px-3 py-2 font-mono text-[#17191D]">{w.pins}</td>
+                      <td className="px-3 py-2 text-[#4B5563]">{w.notes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="grid md:grid-cols-2 gap-3 text-[11px]">
+              <div className="p-3 rounded bg-[#F9FAFB] border border-[#E5E7EB] space-y-1">
+                <div className="font-semibold text-[#17191D]">Calibration Steps</div>
+                <ol className="list-decimal list-inside space-y-0.5 text-[#4B5563]">
+                  {ESP32_HARDWARE_GUIDE.calibrationSteps.map((s) => (
+                    <li key={s}>{s}</li>
+                  ))}
+                </ol>
+              </div>
+              <div className="p-3 rounded bg-[#F9FAFB] border border-[#E5E7EB] space-y-1 text-[#4B5563]">
+                <div className="font-semibold text-[#17191D]">Offline Buffer &amp; Watchdog Policy</div>
+                <div>{ESP32_HARDWARE_GUIDE.firmwareConfig.OFFLINE_QUEUE_STORAGE}</div>
+                <div className="font-mono text-[10px] text-[#17191D] pt-1">
+                  Heartbeat: {ESP32_HARDWARE_GUIDE.firmwareConfig.HEARTBEAT_INTERVAL_SEC}s · Disconnect timeout: {ESP32_HARDWARE_GUIDE.firmwareConfig.DISCONNECT_TIMEOUT_SEC}s
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Offline Event Queue & Delivery History */}
       <section className="bg-white border border-[#E5E7EB] rounded-lg overflow-hidden shadow-xs">
