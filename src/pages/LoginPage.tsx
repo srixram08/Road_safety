@@ -122,13 +122,13 @@ export function LoginPage() {
       <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-center p-6 sm:p-10 lg:p-12 bg-white">
         <div className="w-full max-w-md mx-auto space-y-7">
           <div className="flex items-center justify-between lg:hidden">
-            <Link to="/" className="flex items-center gap-2.5 text-[#17191D]">
+            <Link to="/landing" className="flex items-center gap-2.5 text-[#17191D]">
               <span className="inline-flex w-7 h-7 rounded bg-[#E52B32] items-center justify-center font-mono text-xs font-bold text-white">
                 RX
               </span>
               <span className="text-base font-bold">RapidResQ X</span>
             </Link>
-            <Link to="/" className="text-xs font-medium text-[#6B7280] hover:text-[#17191D]">
+            <Link to="/landing" className="text-xs font-medium text-[#6B7280] hover:text-[#17191D]">
               Overview
             </Link>
           </div>

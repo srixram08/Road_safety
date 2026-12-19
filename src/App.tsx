@@ -1,8 +1,9 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { useEffect, useRef } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { AppShell } from './components/AppShell.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { EcosystemProvider, useEcosystem } from './context/EcosystemContext.tsx';
-import { getPostLoginPath } from './lib/viewport.ts';
+import { getInitialLandingPath, getPostLoginPath, isMobileViewport } from './lib/viewport.ts';
 import { CitizenSosPage } from './pages/CitizenSosPage.tsx';
 import { CommandCenter } from './pages/CommandCenter.tsx';
 import { DetectionPage } from './pages/DetectionPage.tsx';
@@ -21,6 +22,20 @@ import { DevicesPage, SettingsPage, UsersPage } from './pages/SystemPages.tsx';
 
 function AuthenticatedApp() {
   const { user, authReady } = useEcosystem();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const checkedInitialMobileRedirect = useRef(false);
+
+  // When an authenticated user first opens `/` on a phone, land on Citizen SOS once
+  // while still letting them open Command Center (`/`) afterwards from the menu.
+  useEffect(() => {
+    if (!authReady && !user) return;
+    if (checkedInitialMobileRedirect.current) return;
+    checkedInitialMobileRedirect.current = true;
+    if (user && location.pathname === '/' && isMobileViewport()) {
+      navigate(getInitialLandingPath(true), { replace: true });
+    }
+  }, [authReady, user, location.pathname, navigate]);
 
   if (!authReady && !user) {
     return (
@@ -31,12 +46,14 @@ function AuthenticatedApp() {
   }
 
   if (!user) {
+    const mobileLanding = isMobileViewport();
     return (
       <Routes>
-        <Route path="/" element={<LandingPage />} />
+        <Route path="/" element={mobileLanding ? <Navigate to={getInitialLandingPath(false)} replace /> : <LandingPage />} />
+        <Route path="/landing" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/sos" element={<CitizenSosPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<Navigate to={getInitialLandingPath(false)} replace />} />
       </Routes>
     );
   }

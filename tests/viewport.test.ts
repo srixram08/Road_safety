@@ -4,6 +4,8 @@ import {
   DESKTOP_POST_LOGIN_PATH,
   MOBILE_BREAKPOINT_MAX_WIDTH,
   MOBILE_POST_LOGIN_PATH,
+  MOBILE_PUBLIC_SOS_PATH,
+  getInitialLandingPath,
   getPostLoginPath,
   isMobileViewport,
 } from '../src/lib/viewport.ts';
@@ -53,5 +55,13 @@ describe('Mobile post-login routing helper', () => {
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+
+  it('routes initial landing on phones to public SOS or authenticated SOS portal', () => {
+    assert.equal(getInitialLandingPath(false, 390), MOBILE_PUBLIC_SOS_PATH);
+    assert.equal(getInitialLandingPath(true, 390), MOBILE_POST_LOGIN_PATH);
+    assert.equal(getInitialLandingPath(false, 767), MOBILE_PUBLIC_SOS_PATH);
+    assert.equal(getInitialLandingPath(false, 768), DESKTOP_POST_LOGIN_PATH);
+    assert.equal(getInitialLandingPath(true, 1280), DESKTOP_POST_LOGIN_PATH);
   });
 });

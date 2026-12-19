@@ -756,18 +756,18 @@ export function CitizenSosPage({ embedded = false }: { embedded?: boolean }) {
   return (
     <div className="min-h-screen bg-[#F4F5F7] text-[#17191D]">
       <header className="h-14 bg-white border-b border-[#E5E7EB] px-5 lg:px-8 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-2.5 text-sm font-bold text-[#17191D]">
+        <Link to="/landing" className="flex items-center gap-2.5 text-sm font-bold text-[#17191D]">
           <span className="inline-flex w-7 h-7 rounded bg-[#E52B32] text-white items-center justify-center font-mono text-xs font-bold">
             RX
           </span>
           RapidResQ X
         </Link>
         <div className="flex items-center gap-4 text-xs font-medium">
-          <Link to="/" className="inline-flex items-center gap-1 text-[#4B5563] hover:text-[#17191D]">
-            <ArrowLeft className="w-3.5 h-3.5" /> Home
+          <Link to="/landing" className="inline-flex items-center gap-1 text-[#4B5563] hover:text-[#17191D]">
+            <ArrowLeft className="w-3.5 h-3.5" /> Overview
           </Link>
           <Link to="/login" className="text-[#E52B32] hover:text-[#D02229] font-semibold">
-            Operator Login
+            Login
           </Link>
         </div>
       </header>

@@ -1,4 +1,5 @@
 export const MOBILE_BREAKPOINT_MAX_WIDTH = 767;
+export const MOBILE_PUBLIC_SOS_PATH = '/sos';
 export const MOBILE_POST_LOGIN_PATH = '/sos-portal';
 export const DESKTOP_POST_LOGIN_PATH = '/';
 
@@ -16,6 +17,16 @@ export function isMobileViewport(width?: number): boolean {
     return window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT_MAX_WIDTH}px)`).matches;
   }
   return window.innerWidth <= MOBILE_BREAKPOINT_MAX_WIDTH;
+}
+
+/**
+ * Returns the initial route when opening `/` on the current device.
+ */
+export function getInitialLandingPath(authenticated: boolean, width?: number): string {
+  if (!isMobileViewport(width)) {
+    return DESKTOP_POST_LOGIN_PATH;
+  }
+  return authenticated ? MOBILE_POST_LOGIN_PATH : MOBILE_PUBLIC_SOS_PATH;
 }
 
 /**
